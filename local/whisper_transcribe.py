@@ -9,7 +9,7 @@ Central's config (includes/config.php); the model is the feature's model row (it
 
 Reads any recording faster-whisper reads (.m4a, .webm, .mp3, .wav, .mp4 ...). Plain: writes the words to the out file,
 one line per stretch of speech. With --options (ai_runLocalModel; {"language": "en", "beam_size": 5, "seconds": <length,
-for progress>}): writes JSON {"segments": [{"start", "end", "text", "no_speech_prob", "avg_logprob", "words":
+for progress>, "vad": false (singing: keep the speech filter off), "prompt": words likely heard}): writes JSON {"segments": [{"start", "end", "text", "no_speech_prob", "avg_logprob", "words":
 [[start, end, word], ...]}]}, every word with its own times. Prints one JSON line: {"seconds": <audio length>, "language": <heard>}.
 """
 import argparse
@@ -40,8 +40,9 @@ if not a.options:
         for s in segments:
             f.write(s.text.strip() + "\n")
 else:
-    segments, info = model.transcribe(a.audio, language=opt.get("language") or None, vad_filter=True, beam_size=int(opt.get("beam_size", 5)),
-                                      condition_on_previous_text=False, word_timestamps=True)
+    # "vad": false for singing (the speech filter drops singing over music); "prompt": words likely heard (a song's own lyrics)
+    segments, info = model.transcribe(a.audio, language=opt.get("language") or None, vad_filter=bool(opt.get("vad", True)), beam_size=int(opt.get("beam_size", 5)),
+                                      condition_on_previous_text=False, word_timestamps=True, initial_prompt=(opt.get("prompt") or None))
     total = float(opt.get("seconds") or 0)
     out = []
     for s in segments:

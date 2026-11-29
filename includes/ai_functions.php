@@ -1107,7 +1107,7 @@ function ai_providerApiBase($provider) {
 }
 
 /**
- * Run one of this server's local models for a feature (its provider is one of AI_LOCAL_MODELS: local_whisper = speech
+ * Run one of this server's local models for a feature (its provider is one of AI_LOCAL_MODELS: local_tts = text spoken in a copied voice, local_whisper = speech
  * to text with every word timed, local_voice = voice prints, local_face = faces and face prints). Same features, tiers
  * and usage log as every request; free. For long work the caller can watch a progress file (0-100).
  *
@@ -1126,13 +1126,14 @@ function ai_runLocalModel($params) {
     $provider = $setup['provider_code'];
     if (!isset(AI_LOCAL_MODELS[$provider])) return ['success' => false, 'error' => "Feature '{$params['feature_code']}' is not a local model"];
     [$script, $modelsDir] = AI_LOCAL_MODELS[$provider];
-    if (AI_WHISPER_PYTHON === '' || $modelsDir === '') return ['success' => false, 'error' => 'Local models are not configured (AICORE_WHISPER_PYTHON, models folders)'];
+    $python = AI_LOCAL_MODELS[$provider][2] ?? AI_WHISPER_PYTHON;      // a model with its own Python names it
+    if ($python === '' || $modelsDir === '') return ['success' => false, 'error' => "Local model $provider is not configured (its Python, models folder)"];
     if (!is_file($params['input'])) return ['success' => false, 'error' => 'The input file is missing'];
     $optFile = tempnam(sys_get_temp_dir(), 'ail');
     $outFile = tempnam(sys_get_temp_dir(), 'ail');
     file_put_contents($optFile, json_encode((object)($params['options'] ?? []), JSON_UNESCAPED_SLASHES));
     try {
-        $cmd = escapeshellarg(AI_WHISPER_PYTHON) . ' ' . escapeshellarg($script) . ' ' . escapeshellarg($params['input']) . ' ' . escapeshellarg($outFile)
+        $cmd = escapeshellarg($python) . ' ' . escapeshellarg($script) . ' ' . escapeshellarg($params['input']) . ' ' . escapeshellarg($outFile)
              . ' --model ' . escapeshellarg($model['model_code']) . ' --models-dir ' . escapeshellarg($modelsDir) . ' --options ' . escapeshellarg($optFile)
              . (!empty($params['progress_file']) ? ' --progress ' . escapeshellarg($params['progress_file']) : '');
         exec($cmd . ' 2>&1', $output, $exitCode);
@@ -1150,6 +1151,42 @@ function ai_runLocalModel($params) {
     } finally {
         @unlink($optFile);
         @unlink($outFile);
+    }
+}
+
+/** Whether a local model's files are on this server (its folder <models folder>/<model code>), e.g. before offering it. */
+function ai_localModelInstalled(string $provider, string $modelCode): bool {
+    if (!isset(AI_LOCAL_MODELS[$provider]) || AI_LOCAL_MODELS[$provider][1] === '' || !preg_match('/^[A-Za-z0-9._-]+$/', $modelCode)) return false;
+    return is_dir(AI_LOCAL_MODELS[$provider][1] . '/' . $modelCode);
+}
+
+/**
+ * A local model that runs as an on-demand service (AI_LOCAL_SERVICES: local_tts, the voice cloner): is it ready, and
+ * start it ($start: a page about to use it, e.g. Say it as it opens). It ends by itself when unused (its script says
+ * how long), so nothing holds the graphics card or memory between uses. The model's own script answers (--state / --start).
+ * @return string 'ready', 'starting' or 'off' ('off' too when the provider has no service or is not configured)
+ */
+function ai_localService(string $provider, bool $start = false): string {
+    if (!in_array($provider, AI_LOCAL_SERVICES, true) || !isset(AI_LOCAL_MODELS[$provider])) return 'off';
+    [$script, $modelsDir] = AI_LOCAL_MODELS[$provider];
+    $python = AI_LOCAL_MODELS[$provider][2] ?? AI_WHISPER_PYTHON;
+    if ($python === '' || $modelsDir === '') return 'off';
+    exec(escapeshellarg($python) . ' ' . escapeshellarg($script) . ($start ? ' --start' : ' --state') . ' --models-dir ' . escapeshellarg($modelsDir) . ' 2>&1', $out, $rc);
+    $state = trim((string) end($out));
+    return in_array($state, ['ready', 'starting'], true) ? $state : 'off';
+}
+
+/**
+ * Ends the on-demand services now (each after the request it is on), so a heavy job can have the whole graphics card;
+ * the next page or request that needs one starts it again. $providers: [] = all of AI_LOCAL_SERVICES.
+ */
+function ai_localServiceStop(array $providers = []): void {
+    foreach ($providers ?: AI_LOCAL_SERVICES as $provider) {
+        if (!in_array($provider, AI_LOCAL_SERVICES, true) || !isset(AI_LOCAL_MODELS[$provider])) continue;
+        [$script, $modelsDir] = AI_LOCAL_MODELS[$provider];
+        $python = AI_LOCAL_MODELS[$provider][2] ?? AI_WHISPER_PYTHON;
+        if ($python === '' || $modelsDir === '') continue;
+        exec(escapeshellarg($python) . ' ' . escapeshellarg($script) . ' --stop --models-dir ' . escapeshellarg($modelsDir) . ' 2>&1');
     }
 }
 
