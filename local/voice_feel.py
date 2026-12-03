@@ -26,9 +26,10 @@ import sys
 
 import local_service        # the on-demand service pattern (shared with voice_clone.py)
 
-PORT = 8766                 # the feeling voice service, on this computer only
+PORT = local_service.PORTS["feel"]     # the feeling voice service, on this computer only
 TASK = "AI Central - Feeling voice service"     # the scheduled task that starts it (as SYSTEM; the website may run it)
 IDLE_MINUTES = 10           # the service ends after this long unused
+GIVE_WAY = (local_service.PORTS["sfx"],)     # services that end before this one starts (two big models never share the card)
 START_WAIT = 120            # seconds a clip waits for the service to be ready after starting it
 SPEED_MIN, SPEED_MAX = 0.5, 2.0     # the model's duration factor range
 FIT_SLACK = 1.04            # a fitted clip may be this much longer than its slot before it is made again
@@ -103,7 +104,7 @@ if a.stop:
     print(local_service.stop(PORT))
     sys.exit(0)
 if a.state or a.start:
-    print(local_service.state(TASK, PORT, a.start))
+    print(local_service.state(TASK, PORT, a.start, GIVE_WAY))
     sys.exit(0)
 
 opt = json.load(open(a.options, encoding="utf-8"))
@@ -112,7 +113,7 @@ j = {"ref_audio": os.path.abspath(a.audio), "text": (opt.get("text") or "").stri
      "speed": opt.get("speed"), "fit_seconds": opt.get("fit_seconds")}
 if not j["text"] or not j["audio_out"]:
     raise SystemExit("options need text and audio_out")
-res = local_service.call(PORT, TASK, j, START_WAIT)
+res = local_service.call(PORT, TASK, j, START_WAIT, give_way=GIVE_WAY)
 if res is None:
     res = job(load(a.models_dir, a.model), j)      # no service: here, loading the model first (slower)
 json.dump(res, open(OUT, "w", encoding="utf-8"))

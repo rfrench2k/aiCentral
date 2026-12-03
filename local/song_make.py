@@ -12,7 +12,9 @@ recording of a voice to steer the singer toward (optional; a likeness, not a cop
 picks), "audio_out": where to write it (.mp3), "bpm": tempo (30-300; none = the model picks), "key": e.g. "A minor"
 (none = the model picks), "seed": a take to make again (none = a new take), "src_audio" + "repaint_start" +
 "repaint_end": make only that range of an earlier song again, keeping the rest (an end past the song's length adds
-that much at the end: extend)}. One take a run. Writes JSON {"file", "seconds", "lyrics", "style", "seed"} and prints
+that much at the end: extend), "src_audio" + "cover_strength" (0-1): a remix of that song instead (ACE-Step's cover: the
+same tune in the style given; 1 = its structure kept strictly, lower = looser), "language": the code the words are sung
+in (e.g. "es"; one of ACE-Step's VALID_LANGUAGES, default "en")}. One take a run. Writes JSON {"file", "seconds", "lyrics", "style", "seed"} and prints
 one JSON line: {"seconds": <length>}.
 """
 import argparse
@@ -50,6 +52,15 @@ os.chdir(ACE)
 from acestep.handler import AceStepHandler
 from acestep.llm_inference import LLMHandler
 from acestep.inference import GenerationParams, GenerationConfig, generate_music
+import random
+import torch
+
+# The take: a new one gets its seed picked here, and torch is seeded with it, so the whole take can be made again
+# ("seed"): ACE-Step seeds its DiT from the seed, but its 5Hz LM (the song's plan / audio codes) only in batch mode
+if seed < 0:
+    seed = random.randint(0, 2**32 - 1)
+torch.manual_seed(seed)
+torch.cuda.manual_seed_all(seed)
 
 _done = [0]
 def progress(value=0, desc=None, **kw):
@@ -73,16 +84,24 @@ lm.initialize(checkpoint_dir=a.models_dir, lm_model_path=os.environ.get("ACESTEP
 
 progress(15)
 style = style or description
+from acestep.constants import VALID_LANGUAGES
+vocal_language = str(opt.get("language") or "en").lower()
+if vocal_language not in VALID_LANGUAGES:
+    vocal_language = "en"
 params =GenerationParams(caption=style[:512], lyrics=lyrics or "[Instrumental]", instrumental=not lyrics or lyrics.strip() == "[Instrumental]",
-                          vocal_language="en", duration=seconds if seconds > 0 else -1, shift=3.0 if "turbo" in a.model else 1.0,
+                          vocal_language=vocal_language, duration=seconds if seconds > 0 else -1, shift=3.0 if "turbo" in a.model else 1.0,
                           reference_audio=voice, bpm=bpm if bpm and 30 <= bpm <= 300 else None, keyscale=key, seed=seed)
-if src:      # Redo a part / Extend: the earlier song kept outside the range
+if src and opt.get("cover_strength") is not None:      # Remix: the earlier song's tune in the new style (its length kept)
+    params.task_type, params.src_audio = "cover", src
+    params.audio_cover_strength = max(0.0, min(1.0, float(opt["cover_strength"])))
+    params.duration = -1
+elif src:      # Redo a part / Extend: the earlier song kept outside the range
     params.task_type, params.src_audio, params.chunk_mask_mode = "repaint", src, "explicit"
     params.repainting_start, params.repainting_end = float(opt.get("repaint_start") or 0), float(opt.get("repaint_end") or -1)
     params.duration = -1
 os.makedirs(os.path.dirname(dest), exist_ok=True)
 tmp = os.path.join(os.path.dirname(dest), "_song_tmp")
-r = generate_music(dit, lm, params, GenerationConfig(batch_size=1, audio_format="mp3", use_random_seed=seed < 0, seeds=[seed] if seed >= 0 else None), save_dir=tmp, progress=progress)
+r = generate_music(dit, lm, params, GenerationConfig(batch_size=1, audio_format="mp3", use_random_seed=False, seeds=[seed]), save_dir=tmp, progress=progress)
 if not r.success:
     raise SystemExit("could not make the song: " + str(r.error))
 made = r.audios[0]["path"]

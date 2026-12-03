@@ -339,6 +339,7 @@ class OpenAIProcessor implements BaseProcessor {
      * - OpenAI: https://api.openai.com/v1/chat/completions
      * - Kimi: https://api.moonshot.ai/v1/chat/completions
      * - Grok: https://api.x.ai/v1/chat/completions
+     * - Groq: https://api.groq.com/openai/v1/chat/completions
      *
      * @param string $modelCode Model code
      * @param string $providerCode Provider code (openai, kimi, grok)
@@ -350,6 +351,8 @@ class OpenAIProcessor implements BaseProcessor {
                 return 'https://api.moonshot.ai/v1/chat/completions';
             case 'grok':
                 return 'https://api.x.ai/v1/chat/completions';
+            case 'groq':
+                return 'https://api.groq.com/openai/v1/chat/completions';
             case 'openai':
                 return 'https://api.openai.com/v1/responses';
             default:

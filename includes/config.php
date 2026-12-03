@@ -82,9 +82,20 @@ define('AI_LOCAL_MODELS', [
     'local_video_fix' => [__DIR__ . '/../local/video_fix.py', AI_BIG_MODELS_DIR, AI_PICTURE_PYTHON],        // an old home video restored (<big>/video-restore)
     'local_picture'   => [__DIR__ . '/../local/picture_make.py', AI_BIG_MODELS_DIR, AI_PICTURE_PYTHON],     // a picture from words, or changed by words (<big>/flux.2-klein-4b)
     'local_talking'   => [__DIR__ . '/../local/talking_photo.py', AI_BIG_MODELS_DIR, AI_PICTURE_PYTHON],    // a photo of a face speaking a sound clip (<big>/ditto)
+    'local_dictation' => [__DIR__ . '/../local/dictation_service.py', AI_WHISPER_MODELS_DIR],              // dictation: local_whisper's model kept loaded (api/dictation.php)
 ]);
 // Local models that run as an on-demand service (ai_localService): started when a page is about to use them, ending
 // by themselves when unused, so nothing holds the graphics card or memory between uses.
-define('AI_LOCAL_SERVICES', ['local_tts', 'local_feel']);
+define('AI_LOCAL_SERVICES', ['local_tts', 'local_feel', 'local_sfx']);     // voice cloner, feeling voice, sound effects (ai/local/local_service.py: their ports, which give way to which)
+// Their ports on this computer (the same as local_service.py PORTS): a page sees which are loaded without starting Python.
+define('AI_LOCAL_SERVICE_PORTS', ['local_tts' => 8765, 'local_feel' => 8766, 'local_sfx' => 8767, 'local_dictation' => 8768]);
+// Dictation (api/dictation.php) stays loaded but gives way to any other use of the graphics card. A local model job
+// leaves a marker file here while it runs (ai_gpuJobBegin), so dictation goes to Groq meanwhile.
+define('AI_GPU_JOBS_DIR', defined('AICORE_GPU_JOBS_DIR') ? AICORE_GPU_JOBS_DIR : '');
+// Dictation through AI Central (api/dictation.php) is its own program, apart from the desktop app's own Groq use:
+// its client keys, its two features and its usage.
+define('AI_DICTATION_PROGRAM', 'FREEFLOWLOCAL');
+define('AI_DICTATION_LOCAL_FEATURE', 'dictation_local');   // on this server (local_whisper)
+define('AI_DICTATION_GROQ_FEATURE', 'dictation_groq');     // while the graphics card is taken (Groq, AI Central's key)
 
 ?>

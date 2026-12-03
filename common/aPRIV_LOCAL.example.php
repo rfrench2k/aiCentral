@@ -17,6 +17,9 @@ define('AICORE_API_EXTRA_CALLERS', []);
 // whisper models are kept in (downloaded there on first use). Leave empty when the provider is not used.
 define('AICORE_WHISPER_PYTHON', '');
 define('AICORE_WHISPER_MODELS_DIR', '');
+define('AICORE_GPU_JOBS_DIR', '');         // a folder every account that runs local models can write: markers of jobs running (dictation gives way meanwhile)
+define('AICORE_DICTATION_TEST_KEY', '');   // (optional) the private link to the dictation test page: /tools/dictation.php?k=<this>; empty = owner login only
+define('AICORE_DICTATION_TEST_USER', '');  // the user whose usage the private link's tries count as
 define('AICORE_TTS_PYTHON', '');          // the Python with qwen-tts (voice cloning, provider local_tts); its model in <local models folder>/qwen3-tts
 define('AICORE_SONG_PYTHON', '');         // the Python with ACE-Step (songs, provider local_song); its models in <local models folder>/ace-step
 define('AICORE_VIDEO_PYTHON', '');        // the Python with LTX-2 (video with sound, provider local_video); its models in <local models folder>/ltx

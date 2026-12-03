@@ -1,20 +1,25 @@
 """
 local_service.py - the one on-demand service pattern of the local models that keep their model loaded between uses
-(voice_clone.py, voice_feel.py). Standard library only, so any model's own Python can use it.
+(voice_clone.py, voice_feel.py, sound_make.py). Standard library only, so any model's own Python can use it.
 
 A service runs only while it is used: a scheduled task (as SYSTEM, no start-up trigger) starts "<script> --serve"; it
 loads its model, then answers only this computer (127.0.0.1:<port>), one request at a time; after idle_minutes unused it
 ends, so the graphics card and the memory are free again. AI Central asks "--state" / "--start" (ai_localService), and
 the script's normal run hands its request to the service, starting it first.
 
+Two big models never share the graphics card: a service that starts first ends the ones it must not share it with
+(give_way: their ports, from PORTS), each after the request it is on. The dictation service (dictation_service.py) is
+the exception that stays loaded while unused: every other service ends it first, and never the other way round.
+
     listening(port)                        is it answering
     task_running(task)                     the task runs (loading the model, not answering yet)
-    start(task, port)                      runs the task unless it is answering
-    state(task, port, start_it)            'ready' | 'starting' | 'off' (what --state / --start print)
+    start(task, port, give_way)            runs the task unless it is answering (the give_way services end first)
+    state(task, port, start_it, give_way)  'ready' | 'starting' | 'off' (what --state / --start print)
     serve(port, idle_minutes, handle)      the service: handle(request dict) -> answer dict, one at a time
     stop(port)                             asks it to end now (after the request it is on), e.g. before a heavy job
                                            needs the whole graphics card ("--stop")
-    call(port, task, request, wait, timeout)   a request to the service, starting it first; None when it cannot be reached
+    call(port, task, request, wait, timeout, give_way)   a request to the service, starting it first; None when it
+                                           cannot be reached
 """
 import json
 import os
@@ -25,6 +30,9 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORTS = {"voice": 8765, "feel": 8766, "sfx": 8767, "dictation": 8768}      # each service's port, on this computer only (also AI_LOCAL_SERVICE_PORTS in includes/config.php)
+VOICES = (PORTS["voice"], PORTS["feel"])                # the voice services (they may share the card with each other)
 
 
 def listening(port):
@@ -40,14 +48,16 @@ def task_running(task):
     return "Running" in r.stdout
 
 
-def start(task, port):
+def start(task, port, give_way=()):
     if not listening(port):
+        for p in tuple(give_way) + ((PORTS["dictation"],) if port != PORTS["dictation"] else ()):     # dictation gives way to every other service
+            stop(p)
         subprocess.run(["schtasks", "/run", "/tn", task], capture_output=True)
 
 
-def state(task, port, start_it=False):
+def state(task, port, start_it=False, give_way=()):
     if start_it:
-        start(task, port)
+        start(task, port, give_way)
     return "ready" if listening(port) else ("starting" if start_it or task_running(task) else "off")
 
 
@@ -102,11 +112,11 @@ def stop(port):
     return "off" if not listening(port) else "ready"
 
 
-def call(port, task, request, wait=90, timeout=600):
+def call(port, task, request, wait=90, timeout=600, give_way=()):
     """The service's answer to one request, starting it first (waiting up to `wait` s); None when it cannot be reached.
     The service's own error stops the script (SystemExit with its message)."""
     if not listening(port):
-        start(task, port)
+        start(task, port, give_way)
         for _ in range(wait):
             if listening(port):
                 break
@@ -116,5 +126,7 @@ def call(port, task, request, wait=90, timeout=600):
         return json.loads(urllib.request.urlopen(req, timeout=timeout).read())
     except urllib.error.HTTPError as e:
         raise SystemExit("service: " + json.loads(e.read() or b"{}").get("error", str(e)))
-    except (urllib.error.URLError, ConnectionError, TimeoutError):
+    except TimeoutError:        # it is there but busy: loading a second copy of the model here would only make it worse
+        raise SystemExit(f"service: no answer in {timeout} s")
+    except (urllib.error.URLError, ConnectionError):
         return None

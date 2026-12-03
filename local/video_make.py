@@ -38,6 +38,13 @@ import sys
 import tempfile
 import time
 
+if os.name == "nt":     # below normal priority, its LTX and ffmpeg runs too (they inherit it): the server stays usable
+    import ctypes
+    _k = ctypes.windll.kernel32
+    _k.GetCurrentProcess.restype = ctypes.c_void_p          # a 64-bit handle (the default int one is refused)
+    _k.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    _k.SetPriorityClass(_k.GetCurrentProcess(), 0x4000)
+
 FPS = 24
 FILES = {          # LTX-2.5's files (the fast pipeline's set)
     "--transformer-path": "diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors",
@@ -52,9 +59,13 @@ ADDONS = {         # add-on => its folder in <models> and its files there
     "face": ("ingredients", {"lora": "ltx-2.5-22b-ic-lora-ingredients-0.9.safetensors"}),
     "still": ("cinemagraph", {"lora": "ltx-2.5-22b-lora-cinemagraph-0.9.safetensors"}),
 }
-STILL_WORD = "CINEMAGRAPH_MOTION"     # the Living photo LoRA's trigger word
+STILL_STRENGTH = "1.2"                # the Living photo LoRA (its model card: 1.0-1.2; 1.0 still moved the subject)
+STILL_WORD = "CINEMAGRAPH_MOTION, tripod locked-off static camera, zero camera movement, seamless natural loop"     # the Living photo LoRA's trigger word and its model card's camera words
+STILL_GUIDE = ["--num-inference-steps", "30", "--video-cfg-guidance-scale", "4.0",      # its model card: 30 steps, guidance 4,
+               "--video-stg-guidance-scale", "1.0", "--video-stg-blocks", "29"]            # STG 1.0 on block 29 (the full model)
+STILL_AVOID = "camera movement, pan, zoom, the subject moving, worst quality, inconsistent motion, blurry, jittery, distorted"
 FACE_SIZES = {"wide": (768, 448), "tall": (448, 768), "square": (576, 576)}   # the Ingredients IC-LoRA's trained size (768 x 448), turned
-FACE_TEXT = "Reference sheet: close-ups of one person's face from several angles, and a photo of the same person.\n\nGenerated video: "
+FACE_TEXT = "Reference sheet: one panel, a photo of the person who is in the video.\n\nGenerated video: "
 SECONDS_MAX = 20
 WINDOW_FRAMES = 241   # longer clips are made in overlapping windows (--chunked)
 QUANT = ["--quantization", "fp8-cast", "--offload", "cpu"]
@@ -148,7 +159,8 @@ def run_ltx(cmd, bars):
                 prog.bar(int(m.group(1)), int(m.group(2)))
             else:
                 prog.waiting()
-            tail = (tail + [line])[-12:]
+            if not re.search(r"leaked (function|instance|type)|nanobind:", line):   # nanobind's exit noise hides the real error
+                tail = (tail + [line])[-12:]
         else:
             buf += ch
     proc.wait()
@@ -198,12 +210,12 @@ def generate(text, out, seconds, width, height, seed, image="", last="", avoid="
     """One new clip; returns the pipeline's name."""
     frames = frames_for(seconds)
     images, loras = [], []
-    if image:
-        images += ["--image", image, "0", "1.0"]
+    if image:      # Living photo: the start picture at the LoRA's model card strength (0.8)
+        images += ["--image", image, "0", "0.8" if motion == "still" and has("still") else "1.0"]
     if last:
         images += ["--image", last, str(frames - 1), "1.0", "guide"]
     if motion == "still" and has("still"):
-        loras += ["--lora", addon("still", "lora"), "1.0"]
+        loras += ["--lora", addon("still", "lora"), STILL_STRENGTH]
         text = STILL_WORD + ", " + text
     size = ["--num-frames", str(frames), "--frame-rate", str(FPS), "--width", str(width), "--height", str(height), "--seed", str(seed)]
     chunk = ["--chunked"] if frames > WINDOW_FRAMES else []
@@ -212,13 +224,17 @@ def generate(text, out, seconds, width, height, seed, image="", last="", avoid="
     if sheet and has("face"):              # Put us in it: their face from the reference sheet
         ref = os.path.join(work, "sheet.mp4")
         ffmpeg(["-loop", "1", "-i", sheet, "-t", "%.3f" % (max(frames, 121) / FPS + 0.2), "-r", str(FPS),
-                "-vf", "scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black" % (width, height, width, height),
+                "-vf", "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d" % (width, height, width, height),   # fills the frame: black edges came out as black bars
                 "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "12", ref])
         cmd = [sys.executable, "-m", "ltx_pipelines.ic_lora", "--prompt", FACE_TEXT + text] + model_args() + base \
             + ["--lora", addon("face", "lora"), "1.0", "--video-conditioning", ref, "1.0"] \
             + (["--audio-path", audio, "--no-refine-audio"] if audio else [])
         run_ltx(cmd, bars)
         return "face"
+    if motion == "still" and has("still") and has("dev") and not audio:     # Living photo: the full model, its model card's settings
+        cmd = [sys.executable, "-m", "ltx_pipelines.ti2vid_two_stages", "--prompt", text] + model_args(addon("dev", "transformer")) + base             + ["--distilled-lora", addon("dev", "distilled_lora"), "1.0", "--negative-prompt", avoid or STILL_AVOID] + STILL_GUIDE
+        run_ltx(cmd, bars)
+        return "living photo"
     if (audio or avoid) and has("dev"):    # guided: the full model, with a negative prompt and / or made to the sound
         mod = "ltx_pipelines.a2vid_two_stage" if audio else "ltx_pipelines.ti2vid_two_stages"
         cmd = [sys.executable, "-m", mod, "--prompt", text] + model_args(addon("dev", "transformer")) + base \
@@ -306,6 +322,11 @@ try:
         sys.exit(0)
     if not os.path.isfile(dest):
         raise SystemExit("LTX made no file")
+    # its index (moov) moved to the front, nothing re-encoded: a player shows the first frame from the first piece it
+    # gets, not after asking for the file's end too (owner 2026-12-02: the Video page slow on a phone)
+    fast = os.path.join(work, "fast.mp4")
+    ffmpeg(["-i", dest, "-map", "0", "-c", "copy", "-movflags", "+faststart", fast])
+    shutil.move(fast, dest)      # work may be on another drive
     length = length_of(dest)
     if a.progress:
         open(a.progress, "w").write("100")

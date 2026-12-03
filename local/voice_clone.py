@@ -38,9 +38,10 @@ import sys
 
 import local_service        # the on-demand service pattern (shared with voice_feel.py)
 
-PORT = 8765                 # the voice service, on this computer only
+PORT = local_service.PORTS["voice"]     # the voice service, on this computer only
 TASK = "AI Central - Voice service"     # the scheduled task that starts it (as SYSTEM; the website may run it)
 IDLE_MINUTES = 10           # the service ends after this long unused
+GIVE_WAY = (local_service.PORTS["sfx"],)     # services that end before this one starts (two big models never share the card)
 START_WAIT = 90             # seconds a clip waits for the service to be ready after starting it
 PAUSE = 0.25                # seconds of quiet between sentences
 CHARS_PER_SECOND = 14       # usual speaking speed, for the length cap
@@ -159,7 +160,7 @@ if a.stop:
     print(local_service.stop(PORT))
     sys.exit(0)
 if a.state or a.start:
-    print(local_service.state(TASK, PORT, a.start))
+    print(local_service.state(TASK, PORT, a.start, GIVE_WAY))
     sys.exit(0)
 
 opt = json.load(open(a.options, encoding="utf-8"))
@@ -167,7 +168,7 @@ j = {"ref_audio": os.path.abspath(a.audio), "ref_text": (opt.get("ref_text") or 
      "audio_out": opt.get("audio_out") or "", "language": opt.get("language") or "English", "model": a.model}
 if not j["text"] or not j["audio_out"]:
     raise SystemExit("options need text and audio_out")
-res = local_service.call(PORT, TASK, j, START_WAIT)      # the service (started first when it is off: about 20 s)
+res = local_service.call(PORT, TASK, j, START_WAIT, give_way=GIVE_WAY)      # the service (started first when it is off: about 20 s)
 if res is None:
     res = job(load(a.models_dir, a.model), j)      # no service: here, loading the model first (slower)
 json.dump(res, open(a.out, "w", encoding="utf-8"))

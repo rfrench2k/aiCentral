@@ -854,7 +854,8 @@ function ai_generateEmbedding($params) {
  *
  * @param array $params Required keys: user_id, program_id, feature_code, audio_file_path
  *                      Optional: audio_mime (default 'audio/webm'), audio_filename, language (default 'en'; null = detect),
- *                      timeout (seconds, default 30, OpenAI only; long recordings need more)
+ *                      timeout (seconds, default 30, OpenAI only; long recordings need more),
+ *                      prompt (words likely heard, so names come out spelled right; API providers)
  * @return array ['success' => bool, 'text' => string, 'cost' => array, 'error' => string|null]
  */
 function ai_makeTranscriptionRequest($params) {
@@ -899,6 +900,7 @@ function ai_makeTranscriptionRequest($params) {
             'file' => new CURLFile($audioFilePath, $audioMime, $audioFilename),
             'model' => $modelCode
         ];
+        if (!empty($params['prompt'])) $fields['prompt'] = (string)$params['prompt'];     // words likely heard (their spelling)
         if (strpos($modelCode, 'whisper') === 0) {
             if ($language) $fields['language'] = $language;
             $fields['response_format'] = 'verbose_json';   // adds 'duration': the audio length, for usage and limits
@@ -1132,6 +1134,7 @@ function ai_runLocalModel($params) {
     $optFile = tempnam(sys_get_temp_dir(), 'ail');
     $outFile = tempnam(sys_get_temp_dir(), 'ail');
     file_put_contents($optFile, json_encode((object)($params['options'] ?? []), JSON_UNESCAPED_SLASHES));
+    $gpuJob = ai_gpuJobBegin((int)($params['timeout'] ?? 3600));     // dictation gives the graphics card to this job
     try {
         $cmd = escapeshellarg($python) . ' ' . escapeshellarg($script) . ' ' . escapeshellarg($params['input']) . ' ' . escapeshellarg($outFile)
              . ' --model ' . escapeshellarg($model['model_code']) . ' --models-dir ' . escapeshellarg($modelsDir) . ' --options ' . escapeshellarg($optFile)
@@ -1149,9 +1152,109 @@ function ai_runLocalModel($params) {
                          ['type' => $provider, 'input' => basename($params['input']), 'seconds' => $info['seconds'] ?? null, 'count' => $info['count'] ?? null], 0, $ms, 'success', null);
         return ['success' => true, 'result' => $result, 'seconds' => (float)($info['seconds'] ?? 0), 'model' => $model['model_code'], 'error' => null];
     } finally {
+        ai_gpuJobEnd($gpuJob);
         @unlink($optFile);
         @unlink($outFile);
     }
+}
+
+/** Whether something answers on this computer's $port (a local service is loaded). */
+function ai_portListening(int $port): bool {
+    $s = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.05);     // a loaded service answers in under 0.02 s; Windows takes 2 s to give up on a closed port
+    if (!$s) return false;
+    fclose($s);
+    return true;
+}
+
+/** Ends the dictation service now (after the recording it is on), so something else can have the graphics card. */
+function ai_dictationStop(): void {
+    $port = AI_LOCAL_SERVICE_PORTS['local_dictation'];
+    if (!ai_portListening($port)) return;
+    $curl = curl_init("http://127.0.0.1:$port/");
+    curl_setopt_array($curl, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => '{"stop": true}', CURLOPT_RETURNTRANSFER => true,
+                              CURLOPT_HTTPHEADER => ['Content-Type: application/json'], CURLOPT_TIMEOUT => 600]);
+    curl_exec($curl);       // answers (or closes) once it has ended
+    curl_close($curl);
+}
+
+/**
+ * A local model job starts: dictation gives the graphics card to it (ai_dictationStop), and a marker in AI_GPU_JOBS_DIR
+ * says the card is taken until the job ends (ai_gpuJobEnd) or its $seconds are up (a job that died). Returns the marker.
+ */
+function ai_gpuJobBegin(int $seconds): string {
+    ai_dictationStop();
+    if (AI_GPU_JOBS_DIR === '') return '';
+    if (!is_dir(AI_GPU_JOBS_DIR)) @mkdir(AI_GPU_JOBS_DIR, 0775, true);
+    $marker = AI_GPU_JOBS_DIR . '/' . bin2hex(random_bytes(8)) . '.job';
+    @file_put_contents($marker, (string)(time() + max(60, $seconds) + 600));     // until when it counts
+    return $marker;
+}
+
+/** The words from the dictation service (local/dictation_service.py), or null when it is not loaded or did not answer. */
+function ai_dictationLocal(string $audio, string $language, string $prompt, float $seconds): ?array {
+    $port = AI_LOCAL_SERVICE_PORTS['local_dictation'];
+    if (!ai_portListening($port)) return null;
+    $curl = curl_init("http://127.0.0.1:$port/");
+    curl_setopt_array($curl, [CURLOPT_POST => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+                              CURLOPT_POSTFIELDS => json_encode(['audio' => $audio, 'language' => $language, 'prompt' => $prompt]),
+                              CURLOPT_TIMEOUT => 60 + (int)($seconds / 5)]);
+    $body = curl_exec($curl);
+    $code = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+    curl_close($curl);
+    $out = $code === 200 ? json_decode((string)$body, true) : null;
+    return is_array($out) && isset($out['text']) ? $out : null;
+}
+
+/** Starts the dictation service in the background (it loads in a few seconds; the caller does not wait). */
+function ai_dictationStartService(): void {
+    [$script, $modelsDir] = AI_LOCAL_MODELS['local_dictation'];
+    if (AI_WHISPER_PYTHON === '' || $modelsDir === '') return;
+    pclose(popen('start "" /B ' . escapeshellarg(AI_WHISPER_PYTHON) . ' ' . escapeshellarg($script) . ' --start --models-dir ' . escapeshellarg($modelsDir), 'r'));
+}
+
+/**
+ * Dictation (program AI_DICTATION_PROGRAM): a recording's words. On the dictation service when it is loaded (free);
+ * else Groq (AI_DICTATION_GROQ_FEATURE, AI Central's key), and when nothing else has the graphics card (ai_gpuTaken)
+ * the service is started meanwhile, so the next recordings are made here. Logged where it really ran.
+ * $groqOnly: straight to Groq (a side-by-side test).
+ * @return array ['success' => bool, 'text' => string, 'where' => 'local'|'groq', 'error' => string|null]
+ */
+function ai_dictationTranscribe(string $userId, string $audio, string $language, string $prompt, bool $groqOnly = false): array {
+    $seconds = max(0, (filesize($audio) - 44) / 32000);      // a 16 kHz mono 16-bit wav; only for the wait
+    $start = microtime(true);
+    $local = $groqOnly ? null : ai_dictationLocal($audio, $language, $prompt, $seconds);
+    if ($local !== null) {
+        ai_logAudioUsage($userId, AI_DICTATION_PROGRAM, AI_DICTATION_LOCAL_FEATURE, ai_getModelByCodeAndProvider('large-v3', 'local_whisper'),
+                         ['type' => 'transcription', 'seconds' => $local['seconds'] ?? null], 0, (int)round((microtime(true) - $start) * 1000), 'success', null);
+        return ['success' => true, 'text' => (string)$local['text'], 'where' => 'local', 'error' => null];
+    }
+    if (!$groqOnly && !ai_gpuTaken()) ai_dictationStartService();      // the card is free: load it for the next recordings
+    $r = ai_makeTranscriptionRequest(['user_id' => $userId, 'program_id' => AI_DICTATION_PROGRAM, 'feature_code' => AI_DICTATION_GROQ_FEATURE,
+                                      'audio_file_path' => $audio, 'audio_mime' => 'audio/wav', 'audio_filename' => 'audio.wav',
+                                      'language' => $language !== '' ? $language : null, 'prompt' => $prompt, 'timeout' => 30 + (int)($seconds / 10)]);
+    return empty($r['success']) ? ['success' => false, 'text' => '', 'where' => 'groq', 'error' => $r['error'] ?? 'Transcription failed']
+                                : ['success' => true, 'text' => trim((string)$r['text']), 'where' => 'groq', 'error' => null];
+}
+
+/** A local model job ended: its marker goes. */
+function ai_gpuJobEnd(string $marker): void {
+    if ($marker !== '') @unlink($marker);
+}
+
+/**
+ * Whether something other than dictation has the graphics card: another local service is loaded, or a local model
+ * job is running (a marker of ai_gpuJobBegin still in time; markers past their time are removed).
+ */
+function ai_gpuTaken(): bool {
+    foreach (AI_LOCAL_SERVICE_PORTS as $provider => $port) {
+        if ($provider !== 'local_dictation' && ai_portListening($port)) return true;
+    }
+    $taken = false;
+    foreach (AI_GPU_JOBS_DIR !== '' ? (glob(AI_GPU_JOBS_DIR . '/*.job') ?: []) : [] as $marker) {
+        if ((int)@file_get_contents($marker) > time()) $taken = true;
+        else @unlink($marker);
+    }
+    return $taken;
 }
 
 /** Whether a local model's files are on this server (its folder <models folder>/<model code>), e.g. before offering it. */
@@ -1161,7 +1264,7 @@ function ai_localModelInstalled(string $provider, string $modelCode): bool {
 }
 
 /**
- * A local model that runs as an on-demand service (AI_LOCAL_SERVICES: local_tts, the voice cloner): is it ready, and
+ * A local model that runs as an on-demand service (AI_LOCAL_SERVICES: the voice cloner, the feeling voice, sound effects): is it ready, and
  * start it ($start: a page about to use it, e.g. Say it as it opens). It ends by itself when unused (its script says
  * how long), so nothing holds the graphics card or memory between uses. The model's own script answers (--state / --start).
  * @return string 'ready', 'starting' or 'off' ('off' too when the provider has no service or is not configured)
@@ -1206,6 +1309,7 @@ function ai_localWhisperTranscribe($audioFilePath, $modelCode, $language) {
     if ($outFile === false) {
         throw new RuntimeException('Could not make a work file');
     }
+    $gpuJob = ai_gpuJobBegin(3600);     // dictation gives the graphics card to this job
     try {
         $cmd = escapeshellarg(AI_WHISPER_PYTHON) . ' ' . escapeshellarg(AI_WHISPER_SCRIPT) . ' ' . escapeshellarg($audioFilePath) . ' ' . escapeshellarg($outFile)
              . ' --model ' . escapeshellarg($modelCode) . ' --models-dir ' . escapeshellarg(AI_WHISPER_MODELS_DIR)
@@ -1217,6 +1321,7 @@ function ai_localWhisperTranscribe($audioFilePath, $modelCode, $language) {
         $info = json_decode((string)end($output), true);
         return ['text' => trim((string)file_get_contents($outFile)), 'seconds' => (float)($info['seconds'] ?? 0)];
     } finally {
+        ai_gpuJobEnd($gpuJob);
         @unlink($outFile);
     }
 }
