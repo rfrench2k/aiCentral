@@ -54,7 +54,7 @@ while (time() < $stopAt) {
     if (time() - $lastCleanup > 3600) {
         // Prompts/answers are cleared by the caller; drop old rows entirely.
         $conn->query("DELETE FROM claude_cli_jobs WHERE created_at < NOW() - INTERVAL 7 DAY");
-        $conn->query("UPDATE claude_cli_jobs SET status = 'error', error = 'nobody ran it', prompt = ''
+        $conn->query("UPDATE claude_cli_jobs SET status = 'error', error = 'nobody ran it', prompt = '', system_prompt = NULL
                       WHERE status = 'pending' AND created_at < NOW() - INTERVAL 15 MINUTE");
         $lastCleanup = time();
     }
@@ -66,7 +66,7 @@ while (time() < $stopAt) {
 
     // Claim the oldest pending job.
     $conn->begin_transaction();
-    $res = $conn->query("SELECT job_id, caller, cli_args, prompt FROM claude_cli_jobs
+    $res = $conn->query("SELECT job_id, caller, cli_args, prompt, system_prompt FROM claude_cli_jobs
                          WHERE status = 'pending' ORDER BY job_id LIMIT 1 FOR UPDATE SKIP LOCKED");
     $job = $res ? $res->fetch_assoc() : null;
     if (!$job) {
@@ -83,7 +83,7 @@ while (time() < $stopAt) {
     if (!is_array($cliArgs)) {
         $r = ['stdout' => '', 'stderr' => '', 'exit_code' => -1, 'error' => 'Queued job has no argument list'];
     } else {
-        $r = aiCentral_claudeCliRun($cliArgs, (string)$job['prompt'], (string)$job['caller']);
+        $r = aiCentral_claudeCliRun($cliArgs, (string)$job['prompt'], (string)$job['caller'], 540, $job['system_prompt']);
     }
 
     $status = $r['error'] === null ? 'done' : 'error';

@@ -30,3 +30,7 @@ define('AICORE_FEEL_PYTHON', '');          // IndexTTS's .venv Python inside its
 define('AICORE_SWAP_PYTHON', '');          // Seed-VC's .venv Python inside its code folder (singing in another voice, provider local_swap); caches in <local models folder>/seed-vc/hf
 define('AICORE_STEMS_PYTHON', '');         // the Python with demucs (music and singing apart, provider local_stems); its models in <local models folder>/demucs
 define('AICORE_PICTURE_PYTHON', '');       // the Python with spandrel, diffusers, mediapipe, onnxruntime (providers local_photo_fix, local_video_fix, local_picture, local_talking); their models in <big models folder>/photo-restore, video-restore, flux.2-klein-4b, ditto
+
+// Talk's data tool (local/talk_data.php): its read-only login on MySQL and PostgreSQL, made by local/talk_grants.php
+define('AICORE_TALK_DB_USER', 'talk_ro');
+define('AICORE_TALK_DB_PASS', '');

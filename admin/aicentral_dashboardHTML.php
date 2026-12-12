@@ -4,6 +4,7 @@
  */
 $pageTitle = 'AI Central - Dashboard';
 require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/header_ai.php';
+require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/usageFilter.php';
 ?>
 
 <div class="row mb-4">
@@ -13,11 +14,10 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/header_ai.php';
         </h1>
         <p class="text-muted">Monitor AI usage, costs, and system performance</p>
     </div>
-    <div class="col-auto d-flex align-items-center gap-3">
-        <div class="form-check form-switch mb-0" title="Leave out requests that cost nothing (local models such as Ollama)">
-            <input class="form-check-input" type="checkbox" role="switch" id="aicentral-paid-only">
-            <label class="form-check-label small fw-bold" for="aicentral-paid-only">Paid only</label>
-        </div>
+    <div class="col-12 col-lg-auto d-flex flex-wrap align-items-center gap-2">
+        <!-- the time, the apps, the providers and the kinds, for everything on the page (common/usageFilter.php) -->
+        <?= usageFilter_html() ?>
+
         <button class="btn btn-primary" onclick="aiCentral_refreshDashboard()">
             <i class="bi bi-arrow-clockwise"></i> Refresh
         </button>
@@ -36,7 +36,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/header_ai.php';
                         </div>
                     </div>
                     <div class="flex-grow-1 ms-3">
-                        <h6 class="text-muted small mb-1">Total Requests (30d)</h6>
+                        <h6 class="text-muted small mb-1">Total Requests (<span class="aicentral-period-label"></span>)</h6>
                         <h3 class="mb-0" id="aicentral-stat-total-requests">---</h3>
                         <small id="aicentral-stat-requests-change" class="text-muted">Loading...</small>
                     </div>
@@ -45,7 +45,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/header_ai.php';
         </div>
     </div>
 
-    <div class="col-md">
+    <div class="col-md" data-kind="api">
         <div class="card border-0 shadow-sm">
             <div class="card-body">
                 <div class="d-flex align-items-center">
@@ -55,7 +55,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/header_ai.php';
                         </div>
                     </div>
                     <div class="flex-grow-1 ms-3">
-                        <h6 class="text-muted small mb-1">Total Cost (30d)</h6>
+                        <h6 class="text-muted small mb-1">Total Cost (<span class="aicentral-period-label"></span>)</h6>
                         <h3 class="mb-0" id="aicentral-stat-total-cost">---</h3>
                         <small id="aicentral-stat-cost-change" class="text-muted">Loading...</small>
                     </div>
@@ -64,7 +64,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/header_ai.php';
         </div>
     </div>
 
-    <div class="col-md">
+    <div class="col-md" data-kind="cli">
         <div class="card border-0 shadow-sm">
             <div class="card-body">
                 <div class="d-flex align-items-center">
@@ -74,7 +74,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/header_ai.php';
                         </div>
                     </div>
                     <div class="flex-grow-1 ms-3">
-                        <h6 class="text-muted small mb-1">Claude CLI Cost (30d)</h6>
+                        <h6 class="text-muted small mb-1">Claude CLI Cost (<span class="aicentral-period-label"></span>)</h6>
                         <h3 class="mb-0" id="aicentral-stat-cli-cost">---</h3>
                         <small id="aicentral-stat-cli-requests" class="text-muted">Loading...</small>
                     </div>
@@ -93,7 +93,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/header_ai.php';
                         </div>
                     </div>
                     <div class="flex-grow-1 ms-3">
-                        <h6 class="text-muted small mb-1">Active Users (30d)</h6>
+                        <h6 class="text-muted small mb-1">Active Users (<span class="aicentral-period-label"></span>)</h6>
                         <h3 class="mb-0" id="aicentral-stat-active-users">---</h3>
                         <small id="aicentral-stat-users-change" class="text-muted">Loading...</small>
                     </div>
@@ -112,7 +112,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/header_ai.php';
                         </div>
                     </div>
                     <div class="flex-grow-1 ms-3">
-                        <h6 class="text-muted small mb-1">Avg Response Time</h6>
+                        <h6 class="text-muted small mb-1">Avg Response Time (<span class="aicentral-period-label"></span>)</h6>
                         <h3 class="mb-0" id="aicentral-stat-avg-response">---</h3>
                         <small id="aicentral-stat-response-change" class="text-muted">Loading...</small>
                     </div>
@@ -129,7 +129,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/header_ai.php';
         <!-- Requests Over Time Chart -->
         <div class="card border-0 shadow-sm mb-4">
             <div class="card-header bg-white py-3">
-                <h5 class="mb-0"><i class="bi bi-graph-up"></i> Requests Over Time (30 Days)</h5>
+                <h5 class="mb-0"><i class="bi bi-graph-up"></i> Requests Over Time (<span class="aicentral-period-label"></span>)</h5>
             </div>
             <div class="card-body">
                 <canvas id="aicentral-chart-requests" style="max-height: 300px;"></canvas>
@@ -139,7 +139,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/header_ai.php';
         <!-- Recent Requests -->
         <div class="card border-0 shadow-sm">
             <div class="card-header bg-white py-3">
-                <h5 class="mb-0"><i class="bi bi-clock-history"></i> Recent Requests</h5>
+                <h5 class="mb-0"><i class="bi bi-clock-history"></i> Recent Requests (<span class="aicentral-period-label"></span>)</h5>
             </div>
             <div class="card-body p-0">
                 <div class="table-responsive">
@@ -176,7 +176,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/header_ai.php';
         <!-- Cost by Provider Chart -->
         <div class="card border-0 shadow-sm mb-4">
             <div class="card-header bg-white py-3">
-                <h5 class="mb-0"><i class="bi bi-pie-chart-fill"></i> Cost by Provider</h5>
+                <h5 class="mb-0"><i class="bi bi-pie-chart-fill"></i> Cost by Provider (<span class="aicentral-period-label"></span>)</h5>
             </div>
             <div class="card-body">
                 <canvas id="aicentral-chart-providers" style="max-height: 300px;"></canvas>
@@ -186,7 +186,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/header_ai.php';
         <!-- Top Programs -->
         <div class="card border-0 shadow-sm">
             <div class="card-header bg-white py-3">
-                <h5 class="mb-0"><i class="bi bi-trophy-fill"></i> Top Programs (30d)</h5>
+                <h5 class="mb-0"><i class="bi bi-trophy-fill"></i> Top Programs (<span class="aicentral-period-label"></span>)</h5>
             </div>
             <div class="card-body" id="aicentral-top-programs">
                 <div class="text-center py-4">
@@ -204,7 +204,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/header_ai.php';
     <div class="col-12">
         <div class="card border-0 shadow-sm">
             <div class="card-header bg-white py-3">
-                <h5 class="mb-0"><i class="bi bi-cloud-check-fill"></i> Provider Status</h5>
+                <h5 class="mb-0"><i class="bi bi-cloud-check-fill"></i> Provider Status (<span class="aicentral-period-label"></span>)</h5>
             </div>
             <div class="card-body">
                 <div class="row g-3" id="aicentral-providers-status">

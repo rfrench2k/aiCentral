@@ -9,6 +9,7 @@ const PROVIDER_LIMITED_SQL = "(lm.limit_requests_day IS NOT NULL OR lm.limit_aud
 require_once $_SERVER['DOCUMENT_ROOT'] . '/auth/includes/auth_functions.php';
 require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/aPRIV_DB_AI.php';
 require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/common_ai.php';
+require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/usageFilter.php';
 
 header('Content-Type: application/json');
 
@@ -26,6 +27,10 @@ aiCentral_logMessage("Dashboard API: action=$action", 'INFO');
 
 try {
     switch ($action) {
+        case 'getFilters':
+            getFilters();
+            break;
+
         case 'getStats':
             getStats();
             break;
@@ -59,109 +64,80 @@ try {
 }
 
 /**
- * Get dashboard statistics
+ * The filter's choices (common/usageFilter.php)
+ */
+function getFilters() {
+    echo json_encode(['success' => true] + usageFilter_choices());
+}
+
+/**
+ * Get dashboard statistics for the time chosen, each compared with the same length of time before it
+ * (no comparison, null, when the log does not go back that far)
  */
 function getStats() {
     $conn = ai_getDBConnection();
 
-    // Total requests last 30 days
-    $sql = "SELECT COUNT(*) as total, " . aiCentral_costSplitSql() . "
-            FROM ai_usage_log
-            WHERE request_timestamp >= DATE_SUB(NOW(), INTERVAL 30 DAY)
-            AND status = 'success'" . aiCentral_paidOnlySql() . "";
-    $result = $conn->query($sql);
-    $current = $result->fetch_assoc();
-
-    // Previous 30 days for comparison
-    $sql = "SELECT COUNT(*) as total, " . aiCentral_costSplitSql() . "
-            FROM ai_usage_log
-            WHERE request_timestamp >= DATE_SUB(NOW(), INTERVAL 60 DAY)
-            AND request_timestamp < DATE_SUB(NOW(), INTERVAL 30 DAY)
-            AND status = 'success'" . aiCentral_paidOnlySql() . "";
-    $result = $conn->query($sql);
-    $previous = $result->fetch_assoc();
-
-    // Active users
-    $sql = "SELECT COUNT(DISTINCT user_id) as total
-            FROM ai_usage_log
-            WHERE request_timestamp >= DATE_SUB(NOW(), INTERVAL 30 DAY)" . aiCentral_paidOnlySql() . "";
-    $result = $conn->query($sql);
-    $users = $result->fetch_assoc();
-
-    $sql = "SELECT COUNT(DISTINCT user_id) as total
-            FROM ai_usage_log
-            WHERE request_timestamp >= DATE_SUB(NOW(), INTERVAL 60 DAY)
-            AND request_timestamp < DATE_SUB(NOW(), INTERVAL 30 DAY)" . aiCentral_paidOnlySql() . "";
-    $result = $conn->query($sql);
-    $usersPrevious = $result->fetch_assoc();
-
-    // Average response time
-    $sql = "SELECT AVG(response_time_ms) as avg_time
-            FROM ai_usage_log
-            WHERE request_timestamp >= DATE_SUB(NOW(), INTERVAL 30 DAY)
-            AND status = 'success'" . aiCentral_paidOnlySql() . "";
-    $result = $conn->query($sql);
-    $avgTime = $result->fetch_assoc();
-
-    $sql = "SELECT AVG(response_time_ms) as avg_time
-            FROM ai_usage_log
-            WHERE request_timestamp >= DATE_SUB(NOW(), INTERVAL 60 DAY)
-            AND request_timestamp < DATE_SUB(NOW(), INTERVAL 30 DAY)
-            AND status = 'success'" . aiCentral_paidOnlySql() . "";
-    $result = $conn->query($sql);
-    $avgTimePrevious = $result->fetch_assoc();
+    $read = function ($previous) use ($conn) {
+        $where = usageFilter_sql('', $previous);
+        $row = $conn->query("SELECT COUNT(*) as total, AVG(response_time_ms) as avg_time, " . aiCentral_costSplitSql() . "
+                               FROM ai_usage_log WHERE $where AND status = 'success'")->fetch_assoc();
+        $row['users'] = $conn->query("SELECT COUNT(DISTINCT user_id) as total FROM ai_usage_log WHERE $where")->fetch_assoc()['total'];
+        return $row;
+    };
+    $current = $read(false);
+    $comparable = (bool)$conn->query("SELECT MIN(request_timestamp) <= " . usageFilter_range(true)['start'] . " as ok FROM ai_usage_log")->fetch_assoc()['ok'];
+    $previous = $comparable ? $read(true) : null;
+    $change = fn($key) => $previous ? calculatePercentChange($previous[$key], $current[$key]) : null;
 
     echo json_encode([
         'success' => true,
         'stats' => [
             'totalRequests' => [
                 'value' => (int)$current['total'],
-                'change' => calculatePercentChange($previous['total'], $current['total'])
+                'change' => $change('total')
             ],
             'totalCost' => [
                 'value' => (float)$current['api_cost'],
-                'change' => calculatePercentChange($previous['api_cost'], $current['api_cost'])
+                'change' => $change('api_cost')
             ],
             'cliCost' => [
                 'value' => (float)$current['cli_cost'],
                 'requests' => (int)$current['cli_requests']
             ],
             'activeUsers' => [
-                'value' => (int)$users['total'],
-                'change' => calculatePercentChange($usersPrevious['total'], $users['total'])
+                'value' => (int)$current['users'],
+                'change' => $change('users')
             ],
             'avgResponseTime' => [
-                'value' => (float)$avgTime['avg_time'],
-                'change' => calculatePercentChange($avgTimePrevious['avg_time'], $avgTime['avg_time'])
+                'value' => (float)$current['avg_time'],
+                'change' => $change('avg_time')
             ]
         ]
     ]);
 }
 
 /**
- * Get requests chart data (daily for last 30 days)
+ * Get requests chart data: the count for each step of the time chosen (15 minutes, hour, day or week), zeros included
  */
 function getRequestsChart() {
     $conn = ai_getDBConnection();
 
-    $sql = "SELECT DATE(request_timestamp) as date, COUNT(*) as count
-            FROM ai_usage_log
-            WHERE request_timestamp >= DATE_SUB(NOW(), INTERVAL 30 DAY)
-            AND status = 'success'" . aiCentral_paidOnlySql() . "
-            GROUP BY DATE(request_timestamp)
-            ORDER BY date ASC";
-
-    $result = $conn->query($sql);
-
-    $data = [];
+    $range = usageFilter_range();
+    $step = $range['step'];
+    $result = $conn->query("SELECT " . usageFilter_stepSql('request_timestamp', $step) . " as bucket, COUNT(*) as count
+                              FROM ai_usage_log
+                             WHERE " . usageFilter_sql() . " AND status = 'success'
+                             GROUP BY bucket");
+    $counts = [];
     while ($row = $result->fetch_assoc()) {
-        $data[] = [
-            'date' => $row['date'],
-            'count' => (int)$row['count']
-        ];
+        $counts[substr($row['bucket'], 0, 19)] = (int)$row['count'];
+    }
+    $data = [];
+    foreach (usageFilter_steps($range['start'], $range['end'], $step) as $key) {
+        $data[] = ['date' => $key, 'count' => $counts[$key] ?? 0];
     }
 
-    echo json_encode(['success' => true, 'data' => $data]);
+    echo json_encode(['success' => true, 'step' => $step, 'data' => $data]);
 }
 
 /**
@@ -173,9 +149,10 @@ function getProvidersChart() {
     $sql = "SELECT p.provider_name, SUM(ul.total_cost_usd) as cost, COUNT(*) as count
             FROM ai_usage_log ul
             JOIN ai_providers p ON ul.provider_id = p.provider_id
-            WHERE ul.request_timestamp >= DATE_SUB(NOW(), INTERVAL 30 DAY)
-            AND ul.status = 'success'" . aiCentral_paidOnlySql('ul') . "
+            WHERE " . usageFilter_sql('ul') . "
+            AND ul.status = 'success'
             GROUP BY p.provider_id
+            HAVING cost > 0
             ORDER BY cost DESC";
 
     $result = $conn->query($sql);
@@ -204,7 +181,7 @@ function getRecentRequests() {
             FROM ai_usage_log ul
             JOIN ai_providers p ON ul.provider_id = p.provider_id
             JOIN ai_models m ON ul.model_id = m.model_id
-            WHERE 1=1" . aiCentral_paidOnlySql('ul') . "
+            WHERE " . usageFilter_sql('ul') . "
             ORDER BY ul.request_timestamp DESC
             LIMIT 20";
 
@@ -236,8 +213,8 @@ function getTopPrograms() {
 
     $sql = "SELECT program_id, COUNT(*) as count, " . aiCentral_costSplitSql() . "
             FROM ai_usage_log
-            WHERE request_timestamp >= DATE_SUB(NOW(), INTERVAL 30 DAY)
-            AND status = 'success'" . aiCentral_paidOnlySql() . "
+            WHERE " . usageFilter_sql() . "
+            AND status = 'success'
             GROUP BY program_id
             ORDER BY count DESC
             LIMIT 10";
@@ -252,7 +229,8 @@ function getTopPrograms() {
             'apiCost' => (float)$row['api_cost'],
             'cliCost' => (float)$row['cli_cost'],
             'apiRequests' => (int)$row['api_requests'],
-            'cliRequests' => (int)$row['cli_requests']
+            'cliRequests' => (int)$row['cli_requests'],
+            'localRequests' => (int)$row['local_requests']
         ];
     }
 
@@ -260,22 +238,17 @@ function getTopPrograms() {
 }
 
 /**
- * Get provider status
+ * Get provider status: each provider's requests and cost in the time chosen, and its free-tier use
  */
 function getProviderStatus() {
     $conn = ai_getDBConnection();
 
-    // Paid only leaves out free providers, except ones with free-tier limits (their use is shown against the limits)
-    $paidOrLimited = (($_REQUEST['paid_only'] ?? '') === '1')
-        ? " AND (EXISTS (SELECT 1 FROM ai_models pm WHERE pm.provider_id = p.provider_id AND (pm.input_cost_per_million > 0 OR pm.output_cost_per_million > 0))
-                 OR EXISTS (SELECT 1 FROM ai_models lm WHERE lm.provider_id = p.provider_id AND " . PROVIDER_LIMITED_SQL . "))"
-        : '';
     $sql = "SELECT p.provider_id, p.provider_name, p.provider_code, p.is_active,
-                   COUNT(ul.usage_id) as requests_today,
-                   SUM(ul.total_cost_usd) as cost_today
+                   COUNT(ul.usage_id) as requests,
+                   SUM(ul.total_cost_usd) as cost
             FROM ai_providers p
-            LEFT JOIN ai_usage_log ul ON p.provider_id = ul.provider_id AND DATE(ul.request_timestamp) = CURDATE()" . aiCentral_paidOnlySql('ul') . "
-            WHERE 1=1" . $paidOrLimited . "
+            LEFT JOIN ai_usage_log ul ON p.provider_id = ul.provider_id AND " . usageFilter_sql('ul') . "
+            WHERE 1=1" . usageFilter_providersSql('p.provider_id') . usageFilter_kindsSql('p.provider_id') . "
             GROUP BY p.provider_id
             ORDER BY p.provider_name";
 
@@ -289,8 +262,8 @@ function getProviderStatus() {
             'name' => $row['provider_name'],
             'code' => $row['provider_code'],
             'isActive' => (bool)$row['is_active'],
-            'requestsToday' => (int)$row['requests_today'],
-            'costToday' => (float)$row['cost_today'],
+            'requests' => (int)$row['requests'],
+            'cost' => (float)$row['cost'],
             'limits' => $limits[(int)$row['provider_id']] ?? []
         ];
     }
@@ -301,7 +274,7 @@ function getProviderStatus() {
 /**
  * Use of every model with free-tier limits that a feature is set to or that had requests in the last 24 hours, per provider: requests and tokens in the last 24 hours, audio seconds in the
  * last hour and 24 hours (each recording counted at least audio_min_sec, as the provider counts it). Every request
- * through AI Central counts, paid only or not; requests made with the key outside AI Central are not seen.
+ * through AI Central counts, whatever the filters; requests made with the key outside AI Central are not seen.
  * @return array provider_id => [ ['model', 'requestsDay', 'limitRequestsDay', 'audioSecHour', 'limitAudioSecHour', ...], ... ]
  */
 function getModelLimitUse($conn) {

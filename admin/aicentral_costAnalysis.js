@@ -99,6 +99,15 @@ function aiCentral_renderSummary() {
         <div class="col-md-6 col-lg">
             <div class="card border-0 shadow-sm h-100">
                 <div class="card-body text-center">
+                    <div class="text-uppercase text-muted small fw-semibold mb-2">Local (this server, free)</div>
+                    <div class="h2 fw-bold text-secondary mb-0">$0.00</div>
+                    <small class="text-muted">${summary.local_requests.toLocaleString()} requests</small>
+                </div>
+            </div>
+        </div>
+        <div class="col-md-6 col-lg">
+            <div class="card border-0 shadow-sm h-100">
+                <div class="card-body text-center">
                     <div class="text-uppercase text-muted small fw-semibold mb-2">Total Requests</div>
                     <div class="h2 fw-bold text-dark mb-0">${summary.total_requests.toLocaleString()}</div>
                 </div>
@@ -166,6 +175,7 @@ function aiCentral_renderByProgram() {
         { key: 'program_id', label: 'Program' },
         { key: 'api_requests', label: 'API Requests', format: 'number' },
         { key: 'api_cost', label: 'API Cost', format: 'currency' },
+        { key: 'local_requests', label: 'Local Requests (free)', format: 'number' },
         { key: 'cli_requests', label: 'CLI Requests', format: 'number' },
         { key: 'cli_cost', label: 'CLI Cost', format: 'currency' }
     ]);

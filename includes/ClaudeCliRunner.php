@@ -161,15 +161,36 @@ function aiCentral_claudeCliSubscriptionProblem(): ?string {
  * @param string[] $cliArgs e.g. ['--print', '--model', 'claude-opus-5-5', '--json-schema', '{...}']
  * @return array ['stdout' => string, 'stderr' => string, 'exit_code' => int, 'error' => string|null]
  */
-function aiCentral_claudeCliRun(array $cliArgs, string $promptText, string $caller = '', int $timeout = 540): array {
+/**
+ * Only the tools a call needs (owner 2026-12-07): the CLI otherwise sends the descriptions of all its built-in tools
+ * (and any claude.ai connectors) with every call, about 27,000 tokens a meal estimate or camera read never uses.
+ * --allowed-tools only says which may run; --tools decides which exist. So the tools that exist are the ones the call
+ * allows (none when it allows none), and no MCP servers come along (--strict-mcp-config with no --mcp-config).
+ */
+function aiCentral_claudeCliOnlyNeededTools(array $cliArgs): array {
+    if (!in_array('--print', $cliArgs, true) || in_array('--tools', $cliArgs, true)) return $cliArgs;   // only real calls, and never twice
+    $i = array_search('--allowed-tools', $cliArgs, true);
+    $tools = $i !== false && isset($cliArgs[$i + 1]) ? (string)$cliArgs[$i + 1] : '';
+    array_push($cliArgs, '--tools', $tools, '--strict-mcp-config');
+    return $cliArgs;
+}
+
+/**
+ * @param string|null $systemPrompt the caller's system prompt (owner 2026-12-07): written to a file next to the prompt
+ *   file, by the process that runs the CLI (so the queued web path works too). A call with no tools gets it INSTEAD of
+ *   Claude Code's own system prompt (--system-prompt-file: a plain question needs none of the agent's instructions);
+ *   a call with tools gets it added to Claude Code's (--append-system-prompt-file).
+ */
+function aiCentral_claudeCliRun(array $cliArgs, string $promptText, string $caller = '', int $timeout = 540, ?string $systemPrompt = null): array {
     if (!aiCentral_claudeCliCanRunHere()) {
-        return aiCentral_claudeCliQueueAndWait($cliArgs, $promptText, $caller, $timeout);
+        return aiCentral_claudeCliQueueAndWait($cliArgs, $promptText, $caller, $timeout, $systemPrompt);
     }
 
     $problem = aiCentral_claudeCliSubscriptionProblem();
     if ($problem !== null) {
         return ['stdout' => '', 'stderr' => '', 'exit_code' => -1, 'error' => "Claude CLI not run (subscription only): $problem"];
     }
+    $cliArgs = aiCentral_claudeCliOnlyNeededTools($cliArgs);
 
     // Prompt file + a cross-process lock in a system-wide temp dir: concurrent
     // claude CLI runs on the same CLI config folder silently produce empty output,
@@ -180,12 +201,22 @@ function aiCentral_claudeCliRun(array $cliArgs, string $promptText, string $call
     if (!is_dir($tempDir)) {
         @mkdir($tempDir, 0755, true);
     }
-    $promptFile = $tempDir . DIRECTORY_SEPARATOR . 'prompt_' . time() . '_' . bin2hex(random_bytes(4)) . '.txt';
+    $stamp = time() . '_' . bin2hex(random_bytes(4));
+    $promptFile = $tempDir . DIRECTORY_SEPARATOR . 'prompt_' . $stamp . '.txt';
     file_put_contents($promptFile, $promptText);
+    $systemFile = null;
+    if ($systemPrompt !== null && $systemPrompt !== '') {
+        $systemFile = $tempDir . DIRECTORY_SEPARATOR . 'system_' . $stamp . '.txt';
+        file_put_contents($systemFile, $systemPrompt);
+        $t = array_search('--tools', $cliArgs, true);
+        $noTools = $t !== false && ($cliArgs[$t + 1] ?? '') === '';
+        array_push($cliArgs, $noTools ? '--system-prompt-file' : '--append-system-prompt-file', $systemFile);
+    }
 
     $lockHandle = fopen($tempDir . DIRECTORY_SEPARATOR . (aiCentral_claudeCliOwnLogin() ? 'claude_cli_own.lock' : 'claude_cli.lock'), 'c');
     if ($lockHandle === false) {
         @unlink($promptFile);
+        if ($systemFile) @unlink($systemFile);
         return ['stdout' => '', 'stderr' => '', 'exit_code' => -1, 'error' => 'Could not open CLI lock file'];
     }
     $deadline = time() + $timeout;
@@ -197,6 +228,7 @@ function aiCentral_claudeCliRun(array $cliArgs, string $promptText, string $call
     if (!$locked) {
         fclose($lockHandle);
         @unlink($promptFile);
+        if ($systemFile) @unlink($systemFile);
         return ['stdout' => '', 'stderr' => '', 'exit_code' => -1, 'error' => "Timed out ({$timeout}s) waiting for Claude CLI lock"];
     }
 
@@ -205,9 +237,10 @@ function aiCentral_claudeCliRun(array $cliArgs, string $promptText, string $call
     $exitCode = -1;
     try {
         // stdin is the prompt file opened directly. The environment has no API variables.
+        // Run in AI Central's own temp folder: no project's instruction files (CLAUDE.md) or memory ride along.
         $proc = proc_open(aiCentral_claudeCliCommand($cliArgs),
             [0 => ['file', $promptFile, 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
-            $pipes, null, aiCentral_claudeCliEnv());
+            $pipes, $tempDir, aiCentral_claudeCliEnv());
         if (!is_resource($proc)) {
             throw new Exception('proc_open failed');
         }
@@ -222,8 +255,9 @@ function aiCentral_claudeCliRun(array $cliArgs, string $promptText, string $call
         flock($lockHandle, LOCK_UN);
         fclose($lockHandle);
         @unlink($promptFile);
+        if ($systemFile) @unlink($systemFile);
         $cutoff = time() - 3600;
-        foreach (glob($tempDir . DIRECTORY_SEPARATOR . 'prompt_*') ?: [] as $f) {
+        foreach (array_merge(glob($tempDir . DIRECTORY_SEPARATOR . 'prompt_*') ?: [], glob($tempDir . DIRECTORY_SEPARATOR . 'system_*') ?: []) as $f) {
             if (is_file($f) && filemtime($f) < $cutoff) @unlink($f);
         }
     }
@@ -232,14 +266,14 @@ function aiCentral_claudeCliRun(array $cliArgs, string $promptText, string $call
 }
 
 /** Queue the job for the CLI Runner task (runs as the owner) and wait for it. */
-function aiCentral_claudeCliQueueAndWait(array $cliArgs, string $promptText, string $caller, int $timeout): array {
+function aiCentral_claudeCliQueueAndWait(array $cliArgs, string $promptText, string $caller, int $timeout, ?string $systemPrompt = null): array {
     $conn = ai_getDBConnection();
     if (!$conn) {
         return ['stdout' => '', 'stderr' => '', 'exit_code' => -1, 'error' => 'Claude CLI queue: no aicore connection'];
     }
     $argsJson = json_encode(array_values($cliArgs), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);   // the argument list, as JSON
-    $stmt = $conn->prepare("INSERT INTO claude_cli_jobs (caller, cli_args, prompt) VALUES (?, ?, ?)");
-    $stmt->bind_param('sss', $caller, $argsJson, $promptText);
+    $stmt = $conn->prepare("INSERT INTO claude_cli_jobs (caller, cli_args, prompt, system_prompt) VALUES (?, ?, ?, ?)");
+    $stmt->bind_param('ssss', $caller, $argsJson, $promptText, $systemPrompt);
     $stmt->execute();
     $jobId = (int)$conn->insert_id;
     $stmt->close();
@@ -252,7 +286,7 @@ function aiCentral_claudeCliQueueAndWait(array $cliArgs, string $promptText, str
         $row = $res ? $res->fetch_assoc() : null;
         if ($row && ($row['status'] === 'done' || $row['status'] === 'error')) {
             // The result was handed back: don't keep the prompt/answer around.
-            $conn->query("UPDATE claude_cli_jobs SET prompt = '', stdout = NULL, stderr = NULL WHERE job_id = $jobId");
+            $conn->query("UPDATE claude_cli_jobs SET prompt = '', system_prompt = NULL, stdout = NULL, stderr = NULL WHERE job_id = $jobId");
             return [
                 'stdout'    => (string)$row['stdout'],
                 'stderr'    => (string)$row['stderr'],
@@ -261,7 +295,7 @@ function aiCentral_claudeCliQueueAndWait(array $cliArgs, string $promptText, str
             ];
         }
     }
-    $conn->query("UPDATE claude_cli_jobs SET status = 'error', error = 'caller gave up waiting', prompt = '' WHERE job_id = $jobId AND status = 'pending'");
+    $conn->query("UPDATE claude_cli_jobs SET status = 'error', error = 'caller gave up waiting', prompt = '', system_prompt = NULL WHERE job_id = $jobId AND status = 'pending'");
     return ['stdout' => '', 'stderr' => '', 'exit_code' => -1,
             'error' => "Claude CLI Runner did not finish job $jobId within {$timeout}s (is the \"AI Central - CLI Runner\" task running?)"];
 }

@@ -1,11 +1,28 @@
-﻿<?php
+<?php
 /**
  * AI Central Admin - Usage Analysis Backend
+ *
+ * Every number follows the page's filters (usageWhere). Cost is always kept apart: billed (API providers), Claude CLI
+ * (the subscription: what it would have cost, not billed) and local (this server, free); see aiCentral_costSplitSql().
  */
+
+/** What the Breakdown can group by: the SQL key. */
+const USAGE_GROUPS = [
+    'program'  => "ul.program_id",
+    'feature'  => "CONCAT(ul.program_id, '|', ul.feature_code)",
+    'model'    => "ul.model_id",
+    'provider' => "ul.provider_id",
+    'user'     => "ul.user_id",
+    'day'      => "DATE(ul.request_timestamp)",
+];
+/** How many get their own colour in a Breakdown chart; the rest are added up as "All others". */
+const USAGE_CHART_SERIES = 7;
+
 require_once $_SERVER['DOCUMENT_ROOT'] . '/auth/includes/auth_functions.php';
 
 require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/aPRIV_DB_AI.php';
 require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/common_ai.php';
+require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/usageFilter.php';
 
 // SECURITY: Require ADMIN-level authentication for admin functions
 $user = auth_getAuthenticatedUser('AI');
@@ -30,40 +47,16 @@ header('Content-Type: application/json');
 
 try {
     switch ($action) {
-        case 'getUsers':
-            getUsers();
-            break;
-
-        case 'getProviders':
-            getProviders();
-            break;
-
-        case 'getModels':
-            getModels();
-            break;
-
-        case 'getFeatures':
-            getFeatures();
+        case 'getFilters':
+            getFilters();
             break;
 
         case 'getSummary':
             getSummary();
             break;
 
-        case 'getUsageOverTime':
-            getUsageOverTime();
-            break;
-
-        case 'getCostByProvider':
-            getCostByProvider();
-            break;
-
-        case 'getTopUsers':
-            getTopUsers();
-            break;
-
-        case 'getTopPrograms':
-            getTopPrograms();
+        case 'getBreakdown':
+            getBreakdown();
             break;
 
         case 'getUsageData':
@@ -72,22 +65,6 @@ try {
 
         case 'getUsageDetail':
             getUsageDetail();
-            break;
-
-        case 'getByFeatureData':
-            getByFeatureData();
-            break;
-
-        case 'getByUserData':
-            getByUserData();
-            break;
-
-        case 'getByModelData':
-            getByModelData();
-            break;
-
-        case 'getByProgramData':
-            getByProgramData();
             break;
 
         case 'getOutliersData':
@@ -101,7 +78,7 @@ try {
         default:
             echo json_encode(['success' => false, 'error' => 'Invalid action']);
     }
-} catch (Exception $e) {
+} catch (Throwable $e) {
     aiCentral_logMessage("Usage Analysis API error: " . $e->getMessage(), 'ERROR');
     echo json_encode(['success' => false, 'error' => 'Internal error']);
 }
@@ -122,370 +99,188 @@ function aiUsage_userName($userId) {
     return $names[$userId] ?? $userId;
 }
 
-/**
- * Get list of users who have used AI
- */
-function getUsers() {
-    $conn = ai_getDBConnection();
-
-    $result = $conn->query("SELECT DISTINCT user_id FROM ai_usage_log WHERE user_id IS NOT NULL");
-    $users = [];
-
-    while ($row = $result->fetch_assoc()) {
-        $users[] = ['user_id' => $row['user_id'], 'user_name' => aiUsage_userName($row['user_id'])];
-    }
-    usort($users, function ($x, $y) {
-        return strcmp((string)$x['user_name'], (string)$y['user_name']);
-    });
-
-    echo json_encode(['success' => true, 'users' => $users]);
+/** The rows of a query. */
+function usageRows($sql) {
+    return ai_getDBConnection()->query($sql)->fetch_all(MYSQLI_ASSOC);
 }
 
 /**
- * Get list of providers
+ * The page's filters as " WHERE ..." on ai_usage_log ul.
+ * @param string|null $status 'success' or 'failed' instead of the Status chosen on the page
  */
-function getProviders() {
+function usageWhere($status = null) {
     $conn = ai_getDBConnection();
+    $text = fn($value) => "'" . $conn->real_escape_string($value) . "'";
 
-    $sql = "SELECT provider_id, provider_name
-            FROM ai_providers
-            WHERE is_active = 1
-            ORDER BY provider_name";
-
-    $result = $conn->query($sql);
-    $providers = [];
-
-    while ($row = $result->fetch_assoc()) {
-        $providers[] = $row;
+    $sql = ' WHERE ' . usageFilter_sql('ul');
+    foreach (['user' => 'ul.user_id', 'feature' => USAGE_GROUPS['feature'], 'status' => 'ul.status'] as $name => $column) {
+        $value = (string)($name === 'status' && $status !== null ? $status : ($_REQUEST[$name] ?? ''));
+        if ($value !== '') $sql .= " AND $column = " . $text($value);
     }
+    if ((int)($_REQUEST['model'] ?? 0)) $sql .= ' AND ul.model_id = ' . (int)$_REQUEST['model'];
+    foreach (['cost' => 'ul.total_cost_usd', 'tokens' => 'ul.total_tokens'] as $name => $column) {       // "0.01-0.10"
+        $ends = explode('-', (string)($_REQUEST[$name] ?? ''));
+        if (count($ends) === 2) $sql .= " AND $column BETWEEN " . (float)$ends[0] . ' AND ' . (float)$ends[1];
+    }
+    return $sql;
+}
 
-    echo json_encode(['success' => true, 'providers' => $providers]);
+/** Names for what the log holds as codes: usageNames('program')['HEALTH'] = ['name' => 'Health', 'sub' => '']. */
+function usageNames($group) {
+    static $names = [];
+    if (!isset($names[$group])) {
+        $sql = [
+            'program'  => "SELECT program_id AS id, program_name AS name, '' AS sub FROM programs",
+            'feature'  => "SELECT CONCAT(f.program_id, '|', f.feature_code) AS id, f.feature_name AS name, p.program_name AS sub
+                             FROM ai_features f LEFT JOIN programs p ON p.program_id = f.program_id",
+            'model'    => "SELECT m.model_id AS id, m.model_display_name AS name, p.provider_name AS sub
+                             FROM ai_models m JOIN ai_providers p ON p.provider_id = m.provider_id",
+            'provider' => "SELECT provider_id AS id, provider_name AS name, '' AS sub FROM ai_providers",
+        ][$group] ?? null;
+        $names[$group] = $sql ? array_column(usageRows($sql), null, 'id') : [];
+    }
+    return $names[$group];
+}
+
+/** One group's name and the small line under it. */
+function usageName($group, $key) {
+    if ($group === 'user') return ['name' => aiUsage_userName($key), 'sub' => ''];
+    $known = usageNames($group)[$key] ?? null;
+    if ($known && (string)$known['name'] !== '') return ['name' => $known['name'], 'sub' => (string)$known['sub']];
+    if ($group === 'feature') {
+        [$program, $feature] = explode('|', $key, 2);
+        return ['name' => $feature, 'sub' => usageName('program', $program)['name']];
+    }
+    return ['name' => (string)$key, 'sub' => ''];
+}
+
+/** A call's codes as names, for the lists of calls. */
+function usageNamed($row) {
+    $row['user_name'] = aiUsage_userName($row['user_id']);
+    $row['program_name'] = usageName('program', $row['program_id'])['name'];
+    $row['feature_name'] = usageName('feature', $row['program_id'] . '|' . $row['feature_code'])['name'];
+    return $row;
 }
 
 /**
- * Get list of models
+ * The filters' choices: the shared ones (common/usageFilter.php), and the users, models and features
  */
-function getModels() {
-    $conn = ai_getDBConnection();
+function getFilters() {
+    $users = array_map(fn($row) => ['id' => $row['user_id'], 'name' => (string)aiUsage_userName($row['user_id'])],
+        usageRows("SELECT DISTINCT user_id FROM ai_usage_log"));
+    usort($users, fn($x, $y) => strcasecmp($x['name'], $y['name']));
 
-    $sql = "SELECT model_id, model_display_name
-            FROM ai_models
-            WHERE is_active = 1
-            ORDER BY model_display_name";
+    $models = usageRows("SELECT m.model_id AS id, m.model_display_name AS name, m.provider_id FROM ai_models m
+                          WHERE EXISTS (SELECT 1 FROM ai_usage_log ul WHERE ul.model_id = m.model_id) ORDER BY m.model_display_name");
+    $features = array_map(fn($row) => ['id' => $row['program_id'] . '|' . $row['feature_code'], 'program_id' => $row['program_id']] + usageName('feature', $row['program_id'] . '|' . $row['feature_code']),
+        usageRows("SELECT DISTINCT program_id, feature_code FROM ai_usage_log"));
+    usort($features, fn($x, $y) => strcasecmp($x['name'], $y['name']));
 
-    $result = $conn->query($sql);
-    $models = [];
+    echo json_encode(['success' => true, 'users' => $users, 'models' => $models, 'features' => $features] + usageFilter_choices(true));
+}
 
-    while ($row = $result->fetch_assoc()) {
-        $models[] = $row;
+/** The SQL sums every total and Breakdown row is made of. */
+function usageSumsSql() {
+    return "COUNT(*) AS requests, " . aiCentral_costSplitSql('ul') . ",
+            SUM(CASE WHEN ul.provider_id IN (SELECT provider_id FROM ai_providers WHERE is_local = 1) THEN ul.response_time_ms ELSE 0 END) AS local_ms,
+            SUM(ul.input_tokens) AS input_tokens, SUM(ul.output_tokens) AS output_tokens,
+            SUM(COALESCE(ul.cache_read_tokens, 0) + COALESCE(ul.cache_write_tokens, 0)) AS cache_tokens,
+            AVG(ul.response_time_ms) AS avg_ms, COUNT(DISTINCT ul.user_id) AS users, MAX(ul.request_timestamp) AS last_at";
+}
+
+/** A row of usageSumsSql() with its numbers as numbers, and its failed calls. */
+function usageSums($row, $failed) {
+    foreach (['requests', 'api_cost', 'cli_cost', 'api_requests', 'cli_requests', 'local_requests', 'local_ms', 'input_tokens', 'output_tokens', 'cache_tokens', 'avg_ms', 'users'] as $name) {
+        $row[$name] = (float)($row[$name] ?? 0);
     }
-
-    echo json_encode(['success' => true, 'models' => $models]);
+    $row['last_at'] = $row['last_at'] ?? null;
+    $row['failed'] = (int)$failed;
+    return $row;
 }
 
 /**
- * Get list of features
- */
-function getFeatures() {
-    $conn = ai_getDBConnection();
-
-    $sql = "SELECT DISTINCT feature_code, feature_name, program_id
-            FROM ai_features
-            WHERE is_active = 1
-            ORDER BY program_id, feature_name";
-
-    $result = $conn->query($sql);
-    $features = [];
-
-    while ($row = $result->fetch_assoc()) {
-        $features[] = $row;
-    }
-
-    echo json_encode(['success' => true, 'features' => $features]);
-}
-
-/**
- * Get summary statistics
+ * The totals for everything the filters leave in. Failed calls are counted whatever Status is chosen.
  */
 function getSummary() {
-    $conn = ai_getDBConnection();
-
-    list($whereClause, $params, $types) = buildWhereClause();
-
-    $sql = "SELECT
-                COUNT(*) as totalRequests,
-                COALESCE(SUM(total_cost_usd), 0) as totalCost,
-                COALESCE(SUM(total_tokens), 0) as totalTokens,
-                COALESCE(AVG(response_time_ms), 0) as avgResponse
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-    $summary = $result->fetch_assoc();
-
-    echo json_encode(['success' => true, 'summary' => $summary]);
+    $row = usageRows("SELECT " . usageSumsSql() . " FROM ai_usage_log ul" . usageWhere())[0];
+    $failed = usageRows("SELECT COUNT(*) AS n FROM ai_usage_log ul" . usageWhere('failed'))[0]['n'];
+    echo json_encode(['success' => true, 'summary' => usageSums($row, $failed)]);
 }
 
 /**
- * Get usage over time data
+ * The Breakdown: one row per app, feature, model, provider, user or day (group), and the chosen measure over time,
+ * the biggest ones apart and the rest together.
  */
-function getUsageOverTime() {
-    $conn = ai_getDBConnection();
+function getBreakdown() {
+    $group = isset(USAGE_GROUPS[$_REQUEST['group'] ?? '']) ? $_REQUEST['group'] : 'program';
+    $key = USAGE_GROUPS[$group];
+    $isCli = "ul.provider_id IN (SELECT provider_id FROM ai_providers WHERE provider_code = 'claude_cli')";
+    $isLocal = "ul.provider_id IN (SELECT provider_id FROM ai_providers WHERE is_local = 1)";
+    $measures = [       // the row's own field, and the SQL for the chart
+        'billed'   => ['api_cost', "SUM(CASE WHEN $isCli OR $isLocal THEN 0 ELSE ul.total_cost_usd END)"],
+        'cli'      => ['cli_cost', "SUM(CASE WHEN $isCli THEN ul.total_cost_usd ELSE 0 END)"],
+        'requests' => ['requests', 'COUNT(*)'],
+        'tokens'   => ['tokens', 'SUM(ul.total_tokens)'],
+        'time'     => ['local_ms', "SUM(CASE WHEN $isLocal THEN ul.response_time_ms ELSE 0 END)"],
+    ];
+    $measure = isset($measures[$_REQUEST['measure'] ?? '']) ? $_REQUEST['measure'] : 'billed';
+    [$field, $measureSql] = $measures[$measure];
 
-    list($whereClause, $params, $types) = buildWhereClause();
+    $failed = array_column(usageRows("SELECT $key AS k, COUNT(*) AS n FROM ai_usage_log ul" . usageWhere('failed') . " GROUP BY k"), 'n', 'k');
+    $found = array_column(usageRows("SELECT $key AS k, " . usageSumsSql() . " FROM ai_usage_log ul" . usageWhere() . " GROUP BY k"), null, 'k');
+    $rows = [];
+    foreach ($found + array_map(fn($n) => [], $failed) as $k => $row) {
+        $rows[] = ['key' => (string)$k] + usageName($group, $k) + usageSums($row, $failed[$k] ?? 0);
+    }
+    $value = fn($row) => $field === 'tokens' ? $row['input_tokens'] + $row['output_tokens'] : $row[$field];
+    usort($rows, $group === 'day'
+        ? fn($x, $y) => strcmp($y['key'], $x['key'])
+        : fn($x, $y) => [$value($y), $y['api_cost'], $y['cli_cost'], $y['requests']] <=> [$value($x), $x['api_cost'], $x['cli_cost'], $x['requests']]);
 
-    // Determine date grouping based on date range
-    $dateRange = $_REQUEST['dateRange'] ?? 'last7days';
-    $dateFormat = '%Y-%m-%d';
-    $dateLabel = 'DATE(request_timestamp)';
-
-    if ($dateRange === 'today' || $dateRange === 'yesterday') {
-        $dateFormat = '%H:00';
-        $dateLabel = 'DATE_FORMAT(request_timestamp, "%H:00")';
+    // over time: days are one series, everything else the biggest apart
+    $range = usageFilter_range();
+    $steps = usageFilter_steps($range['start'], $range['end'], $range['step']);
+    $at = array_flip($steps);
+    $series = [];
+    $top = [];
+    if ($group !== 'day') {
+        foreach (array_filter($rows, fn($row) => $value($row) > 0) as $row) {
+            if (count($top) < USAGE_CHART_SERIES) {
+                $top[$row['key']] = true;
+                $series[$row['key']] = ['key' => $row['key'], 'name' => $row['name'], 'values' => array_fill(0, count($steps), 0)];
+            }
+        }
+    }
+    $sql = "SELECT " . usageFilter_stepSql('ul.request_timestamp', $range['step']) . " AS step_at, " . ($group === 'day' ? "''" : $key) . " AS k, $measureSql AS v
+              FROM ai_usage_log ul" . usageWhere() . " GROUP BY step_at, k";
+    foreach (usageRows($sql) as $row) {
+        $i = $at[substr($row['step_at'], 0, 19)] ?? null;
+        if ($i === null || (float)$row['v'] == 0) continue;
+        $k = isset($top[$row['k']]) ? $row['k'] : '';
+        $series[$k] ??= ['key' => '', 'name' => $group === 'day' ? '' : 'All others', 'values' => array_fill(0, count($steps), 0)];
+        $series[$k]['values'][$i] += (float)$row['v'];
     }
 
-    $sql = "SELECT
-                $dateLabel as date_label,
-                COUNT(*) as requests
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause
-            GROUP BY date_label
-            ORDER BY date_label";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-
-    $labels = [];
-    $requests = [];
-
-    while ($row = $result->fetch_assoc()) {
-        $labels[] = $row['date_label'];
-        $requests[] = (int)$row['requests'];
-    }
-
-    echo json_encode([
-        'success' => true,
-        'chartData' => [
-            'labels' => $labels,
-            'requests' => $requests
-        ]
-    ]);
+    echo json_encode(['success' => true, 'group' => $group, 'measure' => $measure, 'rows' => $rows,
+        'chart' => ['step' => $range['step'], 'steps' => $steps, 'series' => array_values($series)]]);
 }
 
 /**
- * Get cost by provider data
- */
-function getCostByProvider() {
-    $conn = ai_getDBConnection();
-
-    list($whereClause, $params, $types) = buildWhereClause();
-
-    $sql = "SELECT
-                p.provider_name,
-                COALESCE(SUM(ul.total_cost_usd), 0) as total_cost
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause
-            GROUP BY p.provider_name
-            ORDER BY total_cost DESC";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-
-    $labels = [];
-    $costs = [];
-
-    while ($row = $result->fetch_assoc()) {
-        $labels[] = $row['provider_name'];
-        $costs[] = (float)$row['total_cost'];
-    }
-
-    echo json_encode([
-        'success' => true,
-        'chartData' => [
-            'labels' => $labels,
-            'costs' => $costs
-        ]
-    ]);
-}
-
-/**
- * Get top users data
- */
-function getTopUsers() {
-    $conn = ai_getDBConnection();
-
-    list($whereClause, $params, $types) = buildWhereClause();
-
-    $sql = "SELECT
-                ul.user_id,
-                COUNT(*) as requests
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause
-            GROUP BY ul.user_id
-            ORDER BY requests DESC
-            LIMIT 10";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-
-    $labels = [];
-    $requests = [];
-
-    while ($row = $result->fetch_assoc()) {
-        $labels[] = aiUsage_userName($row['user_id']);
-        $requests[] = (int)$row['requests'];
-    }
-
-    echo json_encode([
-        'success' => true,
-        'chartData' => [
-            'labels' => $labels,
-            'requests' => $requests
-        ]
-    ]);
-}
-
-/**
- * Get top programs data
- */
-function getTopPrograms() {
-    $conn = ai_getDBConnection();
-
-    list($whereClause, $params, $types) = buildWhereClause();
-
-    $sql = "SELECT
-                ul.program_id,
-                COUNT(*) as requests
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause
-            GROUP BY ul.program_id
-            ORDER BY requests DESC
-            LIMIT 10";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-
-    $labels = [];
-    $requests = [];
-
-    while ($row = $result->fetch_assoc()) {
-        $labels[] = $row['program_id'];
-        $requests[] = (int)$row['requests'];
-    }
-
-    echo json_encode([
-        'success' => true,
-        'chartData' => [
-            'labels' => $labels,
-            'requests' => $requests
-        ]
-    ]);
-}
-
-/**
- * Get usage data with pagination
+ * The calls themselves, newest first, a page at a time
  */
 function getUsageData() {
-    $conn = ai_getDBConnection();
-
-    $page = (int)($_REQUEST['page'] ?? 1);
-    $pageSize = (int)($_REQUEST['pageSize'] ?? 50);
-    $offset = ($page - 1) * $pageSize;
-
-    list($whereClause, $params, $types) = buildWhereClause();
-
-    // Get total count
-    $countSql = "SELECT COUNT(*) as total
-                 FROM ai_usage_log ul
-                 JOIN ai_providers p ON ul.provider_id = p.provider_id
-                 JOIN ai_models m ON ul.model_id = m.model_id
-                 $whereClause";
-
-    $stmt = $conn->prepare($countSql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-    $totalRecords = $result->fetch_assoc()['total'];
-
-    // Get paginated data
-    $dataSql = "SELECT
-                    ul.usage_id,
-                    ul.user_id,
-                    ul.program_id,
-                    ul.feature_code,
-                    ul.request_timestamp,
-                    ul.total_tokens,
-                    ul.cache_read_tokens,
-                    ul.cache_write_tokens,
-                    ul.tool_call_count,
-                    ul.total_cost_usd,
-                    ul.response_time_ms,
-                    ul.status,
-                    p.provider_name,
-                    m.model_display_name
-                FROM ai_usage_log ul
-                JOIN ai_providers p ON ul.provider_id = p.provider_id
-                JOIN ai_models m ON ul.model_id = m.model_id
-                $whereClause
-                ORDER BY ul.request_timestamp DESC
-                LIMIT ? OFFSET ?";
-
-    // Add pagination params
-    $paginationParams = $params;
-    $paginationParams[] = $pageSize;
-    $paginationParams[] = $offset;
-    $paginationTypes = $types . 'ii';
-
-    $stmt = $conn->prepare($dataSql);
-    if (!empty($paginationParams)) {
-        $stmt->bind_param($paginationTypes, ...$paginationParams);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-
-    $records = [];
-    while ($row = $result->fetch_assoc()) {
-        $records[] = $row;
-    }
-
-    echo json_encode([
-        'success' => true,
-        'totalRecords' => (int)$totalRecords,
-        'records' => $records
-    ]);
+    $page = max(1, (int)($_REQUEST['page'] ?? 1));
+    $pageSize = max(1, (int)($_REQUEST['pageSize'] ?? 50));
+    $total = usageRows("SELECT COUNT(*) AS total FROM ai_usage_log ul" . usageWhere())[0]['total'];
+    $records = usageRows("SELECT ul.usage_id, ul.user_id, ul.program_id, ul.feature_code, ul.request_timestamp, ul.total_tokens,
+                                 ul.cache_read_tokens, ul.cache_write_tokens, ul.tool_call_count, ul.total_cost_usd, ul.response_time_ms,
+                                 ul.status, p.provider_name, p.provider_code = 'claude_cli' AS is_cli, p.is_local, m.model_display_name
+                            FROM ai_usage_log ul
+                            JOIN ai_providers p ON ul.provider_id = p.provider_id
+                            JOIN ai_models m ON ul.model_id = m.model_id" . usageWhere() . "
+                           ORDER BY ul.request_timestamp DESC, ul.usage_id DESC
+                           LIMIT $pageSize OFFSET " . ($page - 1) * $pageSize);
+    echo json_encode(['success' => true, 'totalRecords' => (int)$total, 'records' => array_map('usageNamed', $records)]);
 }
 
 /**
@@ -499,6 +294,7 @@ function getUsageDetail() {
     $sql = "SELECT
                 ul.*,
                 p.provider_name,
+                p.provider_code = 'claude_cli' AS is_cli,
                 m.model_display_name,
                 ul.complete_ai_response
             FROM ai_usage_log ul
@@ -512,704 +308,75 @@ function getUsageDetail() {
     $result = $stmt->get_result();
 
     if ($row = $result->fetch_assoc()) {
-        echo json_encode(['success' => true, 'record' => $row]);
+        echo json_encode(['success' => true, 'record' => usageNamed($row)]);
     } else {
         echo json_encode(['success' => false, 'error' => 'Record not found']);
     }
 }
 
 /**
- * Export data to CSV
+ * Every call the filters leave in, as a CSV file
  */
 function exportCSV() {
-    $conn = ai_getDBConnection();
-
-    list($whereClause, $params, $types) = buildWhereClause();
-
-    $sql = "SELECT
-                ul.usage_id,
-                ul.request_timestamp,
-                ul.user_id,
-                ul.program_id,
-                ul.feature_code,
-                p.provider_name,
-                m.model_display_name,
-                ul.input_tokens,
-                ul.output_tokens,
-                ul.total_tokens,
-                ul.input_cost_usd,
-                ul.output_cost_usd,
-                ul.total_cost_usd,
-                ul.response_time_ms,
-                ul.status,
-                ul.key_type
+    $result = ai_getDBConnection()->query("SELECT
+                ul.usage_id, ul.request_timestamp, ul.user_id, ul.program_id, ul.feature_code, p.provider_name, m.model_display_name,
+                ul.input_tokens, ul.output_tokens, ul.total_tokens, ul.input_cost_usd, ul.output_cost_usd, ul.total_cost_usd,
+                CASE WHEN p.provider_code = 'claude_cli' THEN 'Claude CLI, not billed' WHEN p.is_local = 1 THEN 'Local, free' ELSE 'Billed' END,
+                ul.response_time_ms, ul.status, ul.key_type
             FROM ai_usage_log ul
             JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause
-            ORDER BY ul.request_timestamp DESC
-            LIMIT 10000";
+            JOIN ai_models m ON ul.model_id = m.model_id" . usageWhere() . "
+            ORDER BY ul.request_timestamp DESC", MYSQLI_USE_RESULT);
 
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-
-    // Set CSV headers
     header('Content-Type: text/csv');
     header('Content-Disposition: attachment; filename="ai_usage_export_' . date('Y-m-d_His') . '.csv"');
-
     $output = fopen('php://output', 'w');
-
-    // Write CSV header
-    fputcsv($output, [
-        'Usage ID',
-        'Timestamp',
-        'User ID',
-        'Program',
-        'Feature',
-        'Provider',
-        'Model',
-        'Input Tokens',
-        'Output Tokens',
-        'Total Tokens',
-        'Input Cost',
-        'Output Cost',
-        'Total Cost',
-        'Response Time (ms)',
-        'Status',
-        'Key Type'
-    ]);
-
-    // Write data rows
-    while ($row = $result->fetch_assoc()) {
-        fputcsv($output, [
-            $row['usage_id'],
-            $row['request_timestamp'],
-            $row['user_id'],
-            $row['program_id'],
-            $row['feature_code'],
-            $row['provider_name'],
-            $row['model_display_name'],
-            $row['input_tokens'],
-            $row['output_tokens'],
-            $row['total_tokens'],
-            $row['input_cost_usd'],
-            $row['output_cost_usd'],
-            $row['total_cost_usd'],
-            $row['response_time_ms'],
-            $row['status'],
-            $row['key_type']
-        ]);
+    fputcsv($output, ['Usage ID', 'Timestamp', 'User ID', 'Program', 'Feature', 'Provider', 'Model', 'Input Tokens', 'Output Tokens', 'Total Tokens',
+        'Input Cost', 'Output Cost', 'Total Cost', 'Billed', 'Response Time (ms)', 'Status', 'Key Type'], ',', '"', '');
+    while ($row = $result->fetch_row()) {
+        fputcsv($output, $row, ',', '"', '');
     }
-
     fclose($output);
 }
 
 /**
- * Build WHERE clause based on filters
- */
-function buildWhereClause() {
-    $conditions = [];
-    $params = [];
-    $types = '';
-
-    // Date range filter
-    $dateRange = $_REQUEST['dateRange'] ?? '';
-    $dateFrom = $_REQUEST['dateFrom'] ?? '';
-    $dateTo = $_REQUEST['dateTo'] ?? '';
-
-    if ($dateRange === 'custom' && $dateFrom && $dateTo) {
-        $conditions[] = "DATE(ul.request_timestamp) BETWEEN ? AND ?";
-        $params[] = $dateFrom;
-        $params[] = $dateTo;
-        $types .= 'ss';
-    } else {
-        switch ($dateRange) {
-            case 'today':
-                $conditions[] = "DATE(ul.request_timestamp) = CURDATE()";
-                break;
-            case 'yesterday':
-                $conditions[] = "DATE(ul.request_timestamp) = DATE_SUB(CURDATE(), INTERVAL 1 DAY)";
-                break;
-            case 'last7days':
-                $conditions[] = "ul.request_timestamp >= DATE_SUB(NOW(), INTERVAL 7 DAY)";
-                break;
-            case 'last30days':
-                $conditions[] = "ul.request_timestamp >= DATE_SUB(NOW(), INTERVAL 30 DAY)";
-                break;
-            case 'thismonth':
-                $conditions[] = "YEAR(ul.request_timestamp) = YEAR(CURDATE()) AND MONTH(ul.request_timestamp) = MONTH(CURDATE())";
-                break;
-            case 'lastmonth':
-                $conditions[] = "YEAR(ul.request_timestamp) = YEAR(DATE_SUB(CURDATE(), INTERVAL 1 MONTH)) AND MONTH(ul.request_timestamp) = MONTH(DATE_SUB(CURDATE(), INTERVAL 1 MONTH))";
-                break;
-        }
-    }
-
-    // User filter
-    $user = $_REQUEST['user'] ?? '';
-    if ($user) {
-        $conditions[] = "ul.user_id = ?";
-        $params[] = $user;
-        $types .= 's';
-    }
-
-    // Program filter
-    $program = $_REQUEST['program'] ?? '';
-    if ($program) {
-        $conditions[] = "ul.program_id = ?";
-        $params[] = $program;
-        $types .= 's';
-    }
-
-    // Provider filter
-    $provider = $_REQUEST['provider'] ?? '';
-    if ($provider) {
-        $conditions[] = "ul.provider_id = ?";
-        $params[] = (int)$provider;
-        $types .= 'i';
-    }
-
-    // Model filter
-    $model = $_REQUEST['model'] ?? '';
-    if ($model) {
-        $conditions[] = "ul.model_id = ?";
-        $params[] = (int)$model;
-        $types .= 'i';
-    }
-
-    // Feature filter
-    $feature = $_REQUEST['feature'] ?? '';
-    if ($feature) {
-        $conditions[] = "ul.feature_code = ?";
-        $params[] = $feature;
-        $types .= 's';
-    }
-
-    // Status filter
-    $status = $_REQUEST['status'] ?? '';
-    if ($status) {
-        $conditions[] = "ul.status = ?";
-        $params[] = $status;
-        $types .= 's';
-    }
-
-    // Cost range filter
-    $cost = $_REQUEST['cost'] ?? '';
-    if ($cost) {
-        $costParts = explode('-', $cost);
-        if (count($costParts) === 2) {
-            $minCost = (float)$costParts[0];
-            $maxCost = (float)$costParts[1];
-            $conditions[] = "ul.total_cost_usd BETWEEN ? AND ?";
-            $params[] = $minCost;
-            $params[] = $maxCost;
-            $types .= 'dd';
-        }
-    }
-
-    // Token range filter
-    $tokens = $_REQUEST['tokens'] ?? '';
-    if ($tokens) {
-        $tokenParts = explode('-', $tokens);
-        if (count($tokenParts) === 2) {
-            $minTokens = (int)$tokenParts[0];
-            $maxTokens = (int)$tokenParts[1];
-            $conditions[] = "ul.total_tokens BETWEEN ? AND ?";
-            $params[] = $minTokens;
-            $params[] = $maxTokens;
-            $types .= 'ii';
-        }
-    }
-
-    // Paid only: requests that cost nothing (local models) left out
-    if (aiCentral_paidOnlySql('ul') !== '') {
-        $conditions[] = "ul.total_cost_usd > 0";
-    }
-
-    $whereClause = '';
-    if (!empty($conditions)) {
-        $whereClause = 'WHERE ' . implode(' AND ', $conditions);
-    }
-
-    return [$whereClause, $params, $types];
-}
-
-/**
- * Get aggregated data by feature
- */
-function getByFeatureData() {
-    $conn = ai_getDBConnection();
-
-    list($whereClause, $params, $types) = buildWhereClause();
-
-    $sql = "SELECT
-                ul.feature_code,
-                f.feature_name,
-                ul.program_id,
-                COUNT(*) as total_requests,
-                AVG(ul.total_tokens) as avg_tokens,
-                AVG(ul.total_cost_usd) as avg_cost,
-                AVG(ul.response_time_ms) as avg_response,
-                SUM(ul.total_cost_usd) as total_cost
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            LEFT JOIN ai_features f ON ul.feature_code = f.feature_code
-            $whereClause
-            GROUP BY ul.feature_code, f.feature_name, ul.program_id
-            ORDER BY total_requests DESC";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-
-    $records = [];
-    while ($row = $result->fetch_assoc()) {
-        $records[] = $row;
-    }
-
-    echo json_encode([
-        'success' => true,
-        'records' => $records
-    ]);
-}
-
-/**
- * Get aggregated data by user
- */
-function getByUserData() {
-    $conn = ai_getDBConnection();
-
-    list($whereClause, $params, $types) = buildWhereClause();
-
-    $sql = "SELECT
-                ul.user_id,
-                COUNT(*) as total_requests,
-                AVG(ul.total_tokens) as avg_tokens,
-                AVG(ul.total_cost_usd) as avg_cost,
-                AVG(ul.response_time_ms) as avg_response,
-                SUM(ul.total_cost_usd) as total_cost,
-                SUM(ul.total_tokens) as total_tokens
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause
-            GROUP BY ul.user_id
-            ORDER BY total_requests DESC";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-
-    $records = [];
-    while ($row = $result->fetch_assoc()) {
-        $row['user_name'] = aiUsage_userName($row['user_id']);
-        $records[] = $row;
-    }
-
-    echo json_encode([
-        'success' => true,
-        'records' => $records
-    ]);
-}
-
-/**
- * Get aggregated data by model
- */
-function getByModelData() {
-    $conn = ai_getDBConnection();
-
-    list($whereClause, $params, $types) = buildWhereClause();
-
-    $sql = "SELECT
-                m.model_id,
-                m.model_display_name,
-                p.provider_name,
-                COUNT(*) as total_requests,
-                AVG(ul.total_tokens) as avg_tokens,
-                AVG(ul.total_cost_usd) as avg_cost,
-                AVG(ul.response_time_ms) as avg_response,
-                SUM(ul.total_cost_usd) as total_cost
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause
-            GROUP BY m.model_id, m.model_display_name, p.provider_name
-            ORDER BY total_requests DESC";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-
-    $records = [];
-    while ($row = $result->fetch_assoc()) {
-        $records[] = $row;
-    }
-
-    echo json_encode([
-        'success' => true,
-        'records' => $records
-    ]);
-}
-
-/**
- * Get aggregated data by program
- */
-function getByProgramData() {
-    $conn = ai_getDBConnection();
-
-    list($whereClause, $params, $types) = buildWhereClause();
-
-    $sql = "SELECT
-                ul.program_id,
-                COUNT(*) as total_requests,
-                AVG(ul.total_tokens) as avg_tokens,
-                AVG(ul.total_cost_usd) as avg_cost,
-                AVG(ul.response_time_ms) as avg_response,
-                SUM(ul.total_cost_usd) as total_cost,
-                SUM(ul.total_tokens) as total_tokens
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause
-            GROUP BY ul.program_id
-            ORDER BY total_requests DESC";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-
-    $records = [];
-    while ($row = $result->fetch_assoc()) {
-        $records[] = $row;
-    }
-
-    echo json_encode([
-        'success' => true,
-        'records' => $records
-    ]);
-}
-
-/**
- * Get outliers data
+ * The users with the highest averages (3 calls or more), and the single biggest calls
  */
 function getOutliersData() {
-    $conn = ai_getDBConnection();
-
-    list($whereClause, $params, $types) = buildWhereClause();
-
-    $data = [];
-
-    // High Token Users (by average)
-    $sql = "SELECT
-                ul.user_id,
-                AVG(ul.total_tokens) as avg_tokens,
-                COUNT(*) as total_requests
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause
-            GROUP BY ul.user_id
-            HAVING COUNT(*) >= 3
-            ORDER BY avg_tokens DESC
-            LIMIT 10";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-    $data['highTokenUsers'] = [];
-    while ($row = $result->fetch_assoc()) {
-        $row['user_name'] = aiUsage_userName($row['user_id']);
-
-        $data['highTokenUsers'][] = $row;
-    }
-
-    // High Cost Users (by average)
-    $sql = "SELECT
-                ul.user_id,
-                AVG(ul.total_cost_usd) as avg_cost,
-                COUNT(*) as total_requests
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause
-            GROUP BY ul.user_id
-            HAVING COUNT(*) >= 3
-            ORDER BY avg_cost DESC
-            LIMIT 10";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-    $data['highCostUsers'] = [];
-    while ($row = $result->fetch_assoc()) {
-        $row['user_name'] = aiUsage_userName($row['user_id']);
-
-        $data['highCostUsers'][] = $row;
-    }
-
-    // Slow Response Users (by average)
-    $whereClauseWithResponse = $whereClause;
-    if (empty($whereClause)) {
-        $whereClauseWithResponse = "WHERE ul.response_time_ms IS NOT NULL";
-    } else {
-        $whereClauseWithResponse .= " AND ul.response_time_ms IS NOT NULL";
-    }
-
-    $sql = "SELECT
-                ul.user_id,
-                AVG(ul.response_time_ms) as avg_response,
-                COUNT(*) as total_requests
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClauseWithResponse
-            GROUP BY ul.user_id
-            HAVING COUNT(*) >= 3
-            ORDER BY avg_response DESC
-            LIMIT 10";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-    $data['slowUsers'] = [];
-    while ($row = $result->fetch_assoc()) {
-        $row['user_name'] = aiUsage_userName($row['user_id']);
-
-        $data['slowUsers'][] = $row;
-    }
-
-    // High Token Individual Requests
-    $sql = "SELECT
-                ul.user_id,
-                ul.feature_code,
-                ul.total_tokens
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause
-            ORDER BY ul.total_tokens DESC
-            LIMIT 10";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-    $data['highTokenRequests'] = [];
-    while ($row = $result->fetch_assoc()) {
-        $data['highTokenRequests'][] = $row;
-    }
-
-    // Most Expensive Individual Requests
-    $sql = "SELECT
-                ul.user_id,
-                ul.feature_code,
-                ul.total_cost_usd
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause
-            ORDER BY ul.total_cost_usd DESC
-            LIMIT 10";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-    $data['expensiveRequests'] = [];
-    while ($row = $result->fetch_assoc()) {
-        $data['expensiveRequests'][] = $row;
-    }
-
-    // Slowest Individual Requests
-    $sql = "SELECT
-                ul.user_id,
-                ul.feature_code,
-                ul.response_time_ms
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause AND ul.response_time_ms IS NOT NULL
-            ORDER BY ul.response_time_ms DESC
-            LIMIT 10";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-    $data['slowRequests'] = [];
-    while ($row = $result->fetch_assoc()) {
-        $data['slowRequests'][] = $row;
-    }
-
-    echo json_encode([
-        'success' => true,
-        'data' => $data
-    ]);
+    $where = usageWhere();
+    $users = fn($column) => array_map(fn($row) => ['user_name' => aiUsage_userName($row['user_id'])] + $row,
+        usageRows("SELECT ul.user_id, AVG($column) AS average, COUNT(*) AS total_requests FROM ai_usage_log ul $where AND $column IS NOT NULL
+                    GROUP BY ul.user_id HAVING COUNT(*) >= 3 ORDER BY average DESC LIMIT 10"));
+    $calls = fn($column, $and = '') => array_map('usageNamed',
+        usageRows("SELECT ul.usage_id, ul.user_id, ul.program_id, ul.feature_code, $column AS value
+                     FROM ai_usage_log ul JOIN ai_providers p ON p.provider_id = ul.provider_id $where AND $column IS NOT NULL $and
+                    ORDER BY $column DESC LIMIT 10"));
+    echo json_encode(['success' => true, 'data' => [
+        'highTokenUsers' => $users('ul.total_tokens'),
+        'highCostUsers' => $users('ul.total_cost_usd'),
+        'slowUsers' => $users('ul.response_time_ms'),
+        'highTokenRequests' => $calls('ul.total_tokens'),
+        'expensiveRequests' => $calls('ul.total_cost_usd', "AND ul.total_cost_usd > 0 AND p.provider_code <> 'claude_cli'"),
+        'expensiveCliRequests' => $calls('ul.total_cost_usd', "AND ul.total_cost_usd > 0 AND p.provider_code = 'claude_cli'"),
+        'slowRequests' => $calls('ul.response_time_ms')
+    ]]);
 }
 
 /**
- * Get trends data over time
+ * The averages per call over time (null where there were no calls), and the number of calls
  */
 function getTrendsData() {
-    $conn = ai_getDBConnection();
-
-    list($whereClause, $params, $types) = buildWhereClause();
-
-    // Determine date grouping based on date range
-    $dateRange = $_REQUEST['dateRange'] ?? 'last7days';
-    $dateLabel = 'DATE(request_timestamp)';
-
-    if ($dateRange === 'today' || $dateRange === 'yesterday') {
-        $dateLabel = 'DATE_FORMAT(request_timestamp, "%H:00")';
+    $range = usageFilter_range();
+    $steps = usageFilter_steps($range['start'], $range['end'], $range['step']);
+    $found = [];
+    foreach (usageRows("SELECT " . usageFilter_stepSql('ul.request_timestamp', $range['step']) . " AS step_at, COUNT(*) AS requests, AVG(ul.total_tokens) AS tokens,
+                               AVG(ul.response_time_ms) AS response, " . aiCentral_costSplitSql('ul') . "
+                          FROM ai_usage_log ul" . usageWhere() . " GROUP BY step_at") as $row) {
+        $row['billed'] = $row['api_requests'] > 0 ? $row['api_cost'] / $row['api_requests'] : null;
+        $row['cli'] = $row['cli_requests'] > 0 ? $row['cli_cost'] / $row['cli_requests'] : null;
+        $found[substr($row['step_at'], 0, 19)] = $row;
     }
-
-    $data = [];
-
-    // Average Tokens Trend
-    $sql = "SELECT
-                $dateLabel as date_label,
-                AVG(ul.total_tokens) as avg_tokens
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause
-            GROUP BY date_label
-            ORDER BY date_label";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-
-    $labels = [];
-    $avgTokens = [];
-    while ($row = $result->fetch_assoc()) {
-        $labels[] = $row['date_label'];
-        $avgTokens[] = (float)$row['avg_tokens'];
-    }
-    $data['avgTokens'] = ['labels' => $labels, 'values' => $avgTokens];
-
-    // Average Cost Trend
-    $sql = "SELECT
-                $dateLabel as date_label,
-                AVG(ul.total_cost_usd) as avg_cost
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause
-            GROUP BY date_label
-            ORDER BY date_label";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-
-    $labels = [];
-    $avgCost = [];
-    while ($row = $result->fetch_assoc()) {
-        $labels[] = $row['date_label'];
-        $avgCost[] = (float)$row['avg_cost'];
-    }
-    $data['avgCost'] = ['labels' => $labels, 'values' => $avgCost];
-
-    // Average Response Time Trend
-    $whereClauseWithResponse = $whereClause;
-    if (empty($whereClause)) {
-        $whereClauseWithResponse = "WHERE ul.response_time_ms IS NOT NULL";
-    } else {
-        $whereClauseWithResponse .= " AND ul.response_time_ms IS NOT NULL";
-    }
-
-    $sql = "SELECT
-                $dateLabel as date_label,
-                AVG(ul.response_time_ms) as avg_response
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClauseWithResponse
-            GROUP BY date_label
-            ORDER BY date_label";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-
-    $labels = [];
-    $avgResponse = [];
-    while ($row = $result->fetch_assoc()) {
-        $labels[] = $row['date_label'];
-        $avgResponse[] = (float)$row['avg_response'];
-    }
-    $data['avgResponse'] = ['labels' => $labels, 'values' => $avgResponse];
-
-    // Request Volume Trend
-    $sql = "SELECT
-                $dateLabel as date_label,
-                COUNT(*) as request_count
-            FROM ai_usage_log ul
-            JOIN ai_providers p ON ul.provider_id = p.provider_id
-            JOIN ai_models m ON ul.model_id = m.model_id
-            $whereClause
-            GROUP BY date_label
-            ORDER BY date_label";
-
-    $stmt = $conn->prepare($sql);
-    if (!empty($params)) {
-        $stmt->bind_param($types, ...$params);
-    }
-    $stmt->execute();
-    $result = $stmt->get_result();
-
-    $labels = [];
-    $requestVolume = [];
-    while ($row = $result->fetch_assoc()) {
-        $labels[] = $row['date_label'];
-        $requestVolume[] = (int)$row['request_count'];
-    }
-    $data['requestVolume'] = ['labels' => $labels, 'values' => $requestVolume];
-
-    echo json_encode([
-        'success' => true,
-        'data' => $data
-    ]);
+    $line = fn($name, $none = null) => array_map(fn($s) => isset($found[$s][$name]) ? (float)$found[$s][$name] : $none, $steps);
+    echo json_encode(['success' => true, 'data' => ['step' => $range['step'], 'steps' => $steps, 'tokens' => $line('tokens'),
+        'billed' => $line('billed'), 'cli' => $line('cli'), 'response' => $line('response'), 'requests' => $line('requests', 0)]]);
 }

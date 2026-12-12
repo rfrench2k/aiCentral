@@ -6,20 +6,37 @@ let aiCentral_dashboardData = {
     charts: {},
     refreshInterval: null
 };
+let aiCentral_dashboardFilter = null;       // the time, apps and providers (common/usageFilter.js)
 
 /**
  * Initialize dashboard
  */
 document.addEventListener('DOMContentLoaded', function() {
-    // "Paid only": requests that cost nothing (local models) left out of every number; remembered in this browser
-    const paidOnly = document.getElementById('aicentral-paid-only');
-    paidOnly.checked = aiCentral_paidOnly();
-    paidOnly.addEventListener('change', () => { aiCentral_paidOnly(paidOnly.checked); aiCentral_loadDashboard(); });
-    aiCentral_loadDashboard();
+    aiCentral_dashboardFilter = aiCentral_usageFilter({ storageKey: 'aiCentral_dashboardFilters', defaultPeriod: '1m', onChange: aiCentral_loadDashboard });
+    aiCentral_dashboardPost('getFilters').then(choices => {
+        if (!choices.success) return;
+        aiCentral_dashboardFilter.start(choices);
+        aiCentral_loadDashboard();
+    }).catch(error => console.error('Error loading filters:', error));
 
     // Auto-refresh every 5 minutes
     aiCentral_dashboardData.refreshInterval = setInterval(aiCentral_loadDashboard, 300000);
 });
+
+/**
+ * Asks the back end, with the page's filters. An answer that comes back after the filters changed is dropped
+ * ({success: false}), so a slow older one never replaces the newer.
+ */
+async function aiCentral_dashboardPost(action) {
+    const sent = aiCentral_dashboardFilter.params();
+    const response = await fetch('/ai/admin/aicentral_dashboardCode.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ action, ...sent })
+    });
+    const data = await response.json();
+    return JSON.stringify(sent) === JSON.stringify(aiCentral_dashboardFilter.params()) ? data : { success: false };
+}
 
 /**
  * Load all dashboard data
@@ -47,13 +64,7 @@ function aiCentral_refreshDashboard() {
  */
 async function aiCentral_loadStats() {
     try {
-        const response = await fetch('/ai/admin/aicentral_dashboardCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({ action: 'getStats', paid_only: aiCentral_paidOnly() ? '1' : '' })
-        });
-
-        const data = await response.json();
+        const data = await aiCentral_dashboardPost('getStats');
         if (data.success) {
             const stats = data.stats;
 
@@ -104,13 +115,7 @@ async function aiCentral_loadStats() {
  */
 async function aiCentral_loadRequestsChart() {
     try {
-        const response = await fetch('/ai/admin/aicentral_dashboardCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({ action: 'getRequestsChart', paid_only: aiCentral_paidOnly() ? '1' : '' })
-        });
-
-        const result = await response.json();
+        const result = await aiCentral_dashboardPost('getRequestsChart');
         if (result.success) {
             const ctx = document.getElementById('aicentral-chart-requests').getContext('2d');
 
@@ -121,7 +126,7 @@ async function aiCentral_loadRequestsChart() {
             aiCentral_dashboardData.charts.requests = new Chart(ctx, {
                 type: 'line',
                 data: {
-                    labels: result.data.map(d => d.date),
+                    labels: result.data.map(d => aiCentral_chartLabel(d.date, result.step)),
                     datasets: [{
                         label: 'Requests',
                         data: result.data.map(d => d.count),
@@ -153,13 +158,7 @@ async function aiCentral_loadRequestsChart() {
  */
 async function aiCentral_loadProvidersChart() {
     try {
-        const response = await fetch('/ai/admin/aicentral_dashboardCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({ action: 'getProvidersChart', paid_only: aiCentral_paidOnly() ? '1' : '' })
-        });
-
-        const result = await response.json();
+        const result = await aiCentral_dashboardPost('getProvidersChart');
         if (result.success) {
             const ctx = document.getElementById('aicentral-chart-providers').getContext('2d');
 
@@ -185,7 +184,7 @@ async function aiCentral_loadProvidersChart() {
                     responsive: true,
                     maintainAspectRatio: false,
                     plugins: {
-                        legend: { position: 'right' },
+                        legend: { position: window.matchMedia('(max-width: 767.98px)').matches ? 'bottom' : 'right' },
                         tooltip: {
                             callbacks: {
                                 label: function(context) {
@@ -207,13 +206,7 @@ async function aiCentral_loadProvidersChart() {
  */
 async function aiCentral_loadRecentRequests() {
     try {
-        const response = await fetch('/ai/admin/aicentral_dashboardCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({ action: 'getRecentRequests', paid_only: aiCentral_paidOnly() ? '1' : '' })
-        });
-
-        const result = await response.json();
+        const result = await aiCentral_dashboardPost('getRecentRequests');
         if (result.success) {
             const tbody = document.querySelector('#aicentral-recent-requests tbody');
 
@@ -230,7 +223,7 @@ async function aiCentral_loadRecentRequests() {
 
                     return `
                     <tr>
-                        <td>${aiCentral_formatDateTime(req.timestamp)}</td>
+                        <td class="text-nowrap">${aiCentral_formatDateTime(req.timestamp)}</td>
                         <td>${aiCentral_escapeHtml(req.user_id)}</td>
                         <td>${aiCentral_escapeHtml(req.program)}</td>
                         <td>${aiCentral_escapeHtml(req.feature)}</td>
@@ -253,13 +246,7 @@ async function aiCentral_loadRecentRequests() {
  */
 async function aiCentral_loadTopPrograms() {
     try {
-        const response = await fetch('/ai/admin/aicentral_dashboardCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({ action: 'getTopPrograms', paid_only: aiCentral_paidOnly() ? '1' : '' })
-        });
-
-        const result = await response.json();
+        const result = await aiCentral_dashboardPost('getTopPrograms');
         if (result.success) {
             const container = document.getElementById('aicentral-top-programs');
 
@@ -281,6 +268,7 @@ async function aiCentral_loadTopPrograms() {
                         </div>
                         <div class="d-flex justify-content-between mt-1">
                             <small class="text-muted">API: $${prog.apiCost.toFixed(2)} (${aiCentral_formatNumber(prog.apiRequests)})</small>
+                            <small class="text-muted">Local: free (${aiCentral_formatNumber(prog.localRequests)})</small>
                             <small class="text-muted">CLI: $${prog.cliCost.toFixed(2)} (${aiCentral_formatNumber(prog.cliRequests)})</small>
                         </div>
                     </div>
@@ -297,13 +285,7 @@ async function aiCentral_loadTopPrograms() {
  */
 async function aiCentral_loadProviderStatus() {
     try {
-        const response = await fetch('/ai/admin/aicentral_dashboardCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({ action: 'getProviderStatus', paid_only: aiCentral_paidOnly() ? '1' : '' })
-        });
-
-        const result = await response.json();
+        const result = await aiCentral_dashboardPost('getProviderStatus');
         if (result.success) {
             const container = document.getElementById('aicentral-providers-status');
 
@@ -317,12 +299,12 @@ async function aiCentral_loadProviderStatus() {
                             </div>
                             <div class="row g-2">
                                 <div class="col-6">
-                                    <small class="text-muted d-block">Requests Today</small>
-                                    <strong>${aiCentral_formatNumber(prov.requestsToday)}</strong>
+                                    <small class="text-muted d-block">Requests</small>
+                                    <strong>${aiCentral_formatNumber(prov.requests)}</strong>
                                 </div>
                                 <div class="col-6">
-                                    <small class="text-muted d-block">Cost Today</small>
-                                    <strong>$${prov.costToday.toFixed(2)}</strong>
+                                    <small class="text-muted d-block">Cost</small>
+                                    <strong>$${prov.cost.toFixed(2)}</strong>
                                 </div>
                             </div>
                             ${aiCentral_limitsHtml(prov.limits)}
@@ -368,11 +350,12 @@ function aiCentral_formatNumber(num) {
 }
 
 /**
- * Utility: Format change percentage
+ * Utility: Format change percentage (null = the log does not go back far enough to compare)
  */
 function aiCentral_formatChange(change) {
+    if (change === null) return 'No earlier data to compare';
     const sign = change > 0 ? '+' : '';
-    return sign + change + '%';
+    return sign + change + '% vs the ' + aiCentral_dashboardFilter.periodLabel().replace(/^1 /, '') + ' before';
 }
 
 /**

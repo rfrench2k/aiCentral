@@ -212,6 +212,7 @@ function getCostData() {
             'total_cost' => (float)$summary['api_cost'],
             'cli_cost' => (float)$summary['cli_cost'],
             'cli_requests' => (int)$summary['cli_requests'],
+            'local_requests' => (int)$summary['local_requests'],
             'avg_cost_per_request' => $summary['api_requests'] > 0 ? (float)$summary['api_cost'] / (int)$summary['api_requests'] : 0
         ],
         'byProvider' => $byProvider,

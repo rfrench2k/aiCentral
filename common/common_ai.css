@@ -121,3 +121,27 @@ canvas {
         padding: 1rem;
     }
 }
+
+/* The dashboard's Recent Requests on a phone: each request folds into two columns, nothing sideways */
+@media (max-width: 767.98px) {
+    #aicentral-recent-requests thead {
+        display: none;
+    }
+
+    #aicentral-recent-requests tbody tr {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        padding: 0.5rem;
+        border-bottom: 1px solid #dee2e6;
+    }
+
+    #aicentral-recent-requests tbody td {
+        padding: 0.15rem 0.5rem;
+        border: 0;
+        overflow-wrap: anywhere;
+    }
+
+    #aicentral-recent-requests tbody td[colspan] {
+        grid-column: 1 / -1;
+    }
+}

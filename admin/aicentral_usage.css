@@ -26,6 +26,7 @@
 /* Chart containers */
 canvas {
     max-width: 100%;
+    max-height: none !important;      /* a chart fills its box */
 }
 
 /* Detail modal pre elements */
@@ -316,4 +317,200 @@ canvas {
 /* Action buttons spacing */
 .gap-2 {
     gap: 0.5rem !important;
+}
+
+/* The filters: one row, two to a line on a phone */
+.usage-filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.usage-filters > select {
+    field-sizing: content;      /* as wide as the name chosen */
+    max-width: 100%;
+}
+
+#aicentral-filter-clear {
+    flex: none;
+    width: 38px;
+    height: 38px;
+    padding: 0;
+}
+
+/* The request pop-up: Copy stays on its heading's line, long text wraps */
+#detailModal h6 {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 0.5rem;
+}
+
+#detailModal h6 .btn {
+    flex: none;
+}
+
+#detailModal pre,
+#detailModal td {
+    overflow-wrap: anywhere;
+}
+
+.usage-filter-buttons {
+    display: flex;
+    gap: 0.5rem;
+    margin-left: auto;
+}
+
+.usage-info {
+    padding: 0 0.25rem;
+    color: #6c757d;
+    border: 0;
+}
+
+.usage-sub {
+    font-size: 0.875rem;
+    font-weight: 400;
+    color: #6c757d;
+}
+
+.usage-loading {
+    opacity: 0.5;
+}
+
+.usage-chart {
+    position: relative;
+}
+
+/* Tiles: a label, the number, a small line */
+.usage-tile {
+    display: flex;
+    flex-direction: column;
+    text-align: left;
+    border: 0;
+    color: inherit;
+}
+
+button.usage-tile:hover {
+    background-color: #f1f6fe !important;
+}
+
+.usage-tile-label,
+.usage-tile-note {
+    font-size: 0.875rem;
+    color: #6c757d;
+}
+
+.usage-tile-value {
+    font-size: 1.5rem;
+}
+
+.card .usage-tile {
+    background-color: #f8f9fa !important;
+    box-shadow: none !important;
+}
+
+/* Tables: small lines under a value, the whole row opens */
+#usage-tab-content td small {
+    display: block;
+    font-weight: 400;
+    color: #6c757d;
+}
+
+.usage-table tbody tr,
+.usage-call {
+    cursor: pointer;
+}
+
+.usage-table tfoot td {
+    font-weight: 600;
+    border-top: 2px solid #dee2e6;
+}
+
+.usage-name {
+    font-weight: 600;
+}
+
+.usage-row-button {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font-weight: 600;
+    text-align: left;
+}
+
+@media (max-width: 767.98px) {
+    .usage-filters > select,
+    .usage-filters > .dropdown {
+        flex: 1 1 calc(50% - 0.25rem);
+        width: calc(50% - 0.25rem) !important;
+    }
+
+    .usage-filters > select.usage-set {
+        flex-basis: 100%;
+    }
+
+    .usage-filters > .dropdown > button {
+        width: 100%;
+    }
+
+    #aicentral-filter-dates {
+        width: 100%;
+        flex-wrap: wrap;
+    }
+
+    /* the tabs: icons, and the name of the open one */
+    #usage-tabs .nav-link {
+        padding: 0.5rem 0.4rem;
+    }
+
+    #usage-tabs .nav-link:not(.active) span {
+        display: none;
+    }
+
+    /* a row folds: its name, then its values with their labels */
+    .usage-table thead {
+        display: none;
+    }
+
+    .usage-table tr {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        padding: 0.5rem;
+        border-bottom: 1px solid #dee2e6;
+    }
+
+    .usage-table td {
+        padding: 0.25rem;
+        border: 0 !important;
+        text-align: left !important;
+    }
+
+    .usage-table td.usage-name {
+        grid-column: 1 / -1;
+    }
+
+    .usage-table tfoot tr {
+        grid-template-columns: 1fr 1fr;
+        border-top: 2px solid #dee2e6;
+    }
+
+    .usage-table td.usage-none {
+        display: none;
+    }
+
+    /* the main numbers; opening a row shows the rest (its Total, or the request's pop-up) */
+    .usage-table tbody td.usage-more,
+    #usage-tab-content .usage-table tbody td[data-label] small:not(.usage-keep) {
+        display: none;
+    }
+
+    .usage-table td[data-label]::before {
+        content: attr(data-label);
+        display: block;
+        font-size: 0.8rem;
+        font-weight: 400;
+        color: #6c757d;
+    }
 }

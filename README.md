@@ -24,6 +24,8 @@ A PHP/MySQL hub that fronts every major AI provider for a fleet of apps. One cal
 
 **Embeddings and audio.** `ai_generateEmbedding()` routes to OpenAI or Ollama embedding endpoints (transient errors are retried); `ai_makeTranscriptionRequest()` routes to OpenAI speech-to-text or to a local Whisper on the server (provider `local_whisper`: `local/whisper_transcribe.py` with faster-whisper; set `AICORE_WHISPER_PYTHON` and `AICORE_WHISPER_MODELS_DIR` in `common/aPRIV_LOCAL.php`; free) and `ai_makeSpeechRequest()` to OpenAI text-to-speech. Same cost tracking, same tier and quota mechanics as chat requests.
 
+**Chat kit.** The shared parts of any chat: pieces with meaning fingerprints, word-plus-meaning search merged by rank, one answer streamed as it is written, and one browser chat window in four layouts (side panel, pop-up, floating, inline) that each app colors its own way. The app keeps its own data and privacy rules. See `chatbot/README.md`.
+
 **Universal embeddable chatbot.** One PHP include plus one JS init call gives any app a working chatbot — sidebar or floating bubble style. Persistent conversations per user per program, auto-titled from the first message. Each chat type defines its system prompt, default model, history length, and retention. Every assistant response links back to its `ai_usage_log` row so chatbot cost rolls into the same dashboard.
 
 **Drop-in settings modals.** Three app-agnostic modals — API Keys, Preferences, Usage — that any consuming app can include. One PHP include plus one function call to render. No AI Central branding in the modal chrome, so they fit cleanly into your app's UI.

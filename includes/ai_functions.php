@@ -1134,7 +1134,8 @@ function ai_runLocalModel($params) {
     $optFile = tempnam(sys_get_temp_dir(), 'ail');
     $outFile = tempnam(sys_get_temp_dir(), 'ail');
     file_put_contents($optFile, json_encode((object)($params['options'] ?? []), JSON_UNESCAPED_SLASHES));
-    $gpuJob = ai_gpuJobBegin((int)($params['timeout'] ?? 3600));     // dictation gives the graphics card to this job
+    // dictation gives the graphics card to this job, unless it is a small model that shares the card (AI_GPU_SHARED)
+    $gpuJob = in_array($provider, AI_GPU_SHARED, true) ? '' : ai_gpuJobBegin((int)($params['timeout'] ?? 3600));
     try {
         $cmd = escapeshellarg($python) . ' ' . escapeshellarg($script) . ' ' . escapeshellarg($params['input']) . ' ' . escapeshellarg($outFile)
              . ' --model ' . escapeshellarg($model['model_code']) . ' --models-dir ' . escapeshellarg($modelsDir) . ' --options ' . escapeshellarg($optFile)

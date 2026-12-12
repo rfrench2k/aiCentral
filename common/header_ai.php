@@ -39,10 +39,10 @@ $user = auth_checkProgramAccess('ai', 'GUEST'); // Will redirect to /auth/login.
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
 
     <!-- Common AI Central CSS -->
-    <link rel="stylesheet" href="/ai/common/common_ai.css">
+    <link rel="stylesheet" href="/ai/common/common_ai.css?v=<?= @filemtime(__DIR__ . '/common_ai.css') ?>">
 
     <!-- Common AI Central JavaScript -->
-    <script src="/ai/common/common_ai.js"></script>
+    <script src="/ai/common/common_ai.js?v=<?= @filemtime(__DIR__ . '/common_ai.js') ?>"></script>
 
     <?php if (isset($additionalCSS)) echo $additionalCSS; ?>
 
@@ -111,11 +111,6 @@ echo getNavbarUserModalsHTML('ai');
                                 </a>
                             </li>
                         </ul>
-                    </li>
-                    <li class="nav-item">
-                        <a class="nav-link" href="/ai/admin/aicentral_costAnalysisHTML.php">
-                            <i class="bi bi-graph-up"></i> Cost Analysis
-                        </a>
                     </li>
                     <li class="nav-item">
                         <a class="nav-link" href="/ai/admin/aicentral_usageHTML.php">

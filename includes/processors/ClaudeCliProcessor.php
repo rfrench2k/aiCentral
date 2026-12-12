@@ -15,9 +15,9 @@
  * subscription login only, never the API; web requests go through the
  * "AI Central - CLI Runner" task, which runs as the owner.
  *
- * Images / PDFs (options['images'] = [['media_type', 'data' (base64)], ...]): the CLI takes no attachments, so each
- * is written to a temporary file and the prompt asks Claude to open it with the Read tool (always allowed then);
- * the files are deleted when the run ends.
+ * Images / PDFs (options['images'] = [['media_type', 'data' (base64)], ...]) go in the first message with the prompt
+ * (stream-json input), so no Read tool and no second turn are needed (owner 2026-12-07). The caller's system prompt
+ * goes as the CLI's own system prompt (aiCentral_claudeCliRun).
  *
  * Environment:
  *   AICORE_CLAUDE_CLI_PATH   Path to the `claude` executable. Default 'claude'.
@@ -54,7 +54,7 @@ class ClaudeCliProcessor implements BaseProcessor {
             'max_tokens'    => $options['max_tokens']    ?? null,
             'json_schema'   => $options['json_schema']   ?? null,
             'effort'        => $options['effort']        ?? null,
-            'allowed_tools' => $options['allowed_tools'] ?? ['Read'],
+            'allowed_tools' => $options['allowed_tools'] ?? [],      // none unless the feature asks (pictures come in the message)
             'images'        => $options['images']        ?? [],
         ];
     }
@@ -147,20 +147,16 @@ class ClaudeCliProcessor implements BaseProcessor {
         $timeout  = (int)(getenv('AICORE_CLAUDE_CLI_TIMEOUT') ?: 180);
         if ($timeout < 10) $timeout = 180;
 
-        $promptText = (string)($body['prompt'] ?? '');
-        [$files, $fileNote] = $this->writeAttachments((array)($body['images'] ?? []));
-        if ($fileNote !== '') {
-            $promptText = $fileNote . "\n\n" . $promptText;
-            if (!in_array('Read', (array)$body['allowed_tools'], true)) $body['allowed_tools'][] = 'Read';
-        }
-        if (!empty($body['system'])) {
-            // Prepend a system block so it is part of the same conversation turn.
-            $promptText = "SYSTEM:\n" . $body['system'] . "\n\nUSER:\n" . $promptText;
-        }
+        // One user message with the pictures / PDFs first and the prompt after them (stream-json input): the CLI
+        // sees them in the first turn, with no Read tool and no second turn that reads the whole prompt again.
+        $content = $this->attachmentBlocks((array)($body['images'] ?? []));
+        $content[] = ['type' => 'text', 'text' => (string)($body['prompt'] ?? '')];
+        $message = json_encode(['type' => 'user', 'message' => ['role' => 'user', 'content' => $content]], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n";
 
         // The arguments, one list item each: aiCentral_claudeCliRun() passes them
         // without a shell, so nothing here needs quoting or escaping.
-        $args = ['--print', '--output-format', 'json', '--dangerously-skip-permissions', '--no-session-persistence'];
+        // stream-json input needs stream-json output (with --verbose); the last line is the same result as --output-format json.
+        $args = ['--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--dangerously-skip-permissions', '--no-session-persistence'];
         if (!empty($body['allowed_tools']) && is_array($body['allowed_tools'])) {
             array_push($args, '--allowed-tools', implode(',', $body['allowed_tools']));
         }
@@ -178,8 +174,9 @@ class ClaudeCliProcessor implements BaseProcessor {
 
         // Subscription login only, never the API; runs as the owner (directly,
         // or through the CLI Runner task when called from a web request).
-        $r = aiCentral_claudeCliRun($args, $promptText, 'ClaudeCliProcessor ' . $modelCode, max($timeout, 540));
-        foreach ($files as $f) @unlink($f);
+        // The caller's system prompt goes as the CLI's system prompt (aiCentral_claudeCliRun).
+        $system = !empty($body['system']) ? (string)$body['system'] : null;
+        $r = aiCentral_claudeCliRun($args, $message, 'ClaudeCliProcessor ' . $modelCode, max($timeout, 540), $system);
         if ($r['error'] !== null) {
             return ['data' => null, 'http_code' => 500, 'error' => $r['error']];
         }
@@ -192,36 +189,29 @@ class ClaudeCliProcessor implements BaseProcessor {
             return ['data' => null, 'http_code' => 500, 'error' => "Claude CLI empty output (exit=$exitCode, stderr=" . ($tail ?: '<empty>') . ')'];
         }
 
-        $decoded = json_decode($stdout, true);
+        // The run's result: the last "result" line of the stream.
+        $decoded = null;
+        foreach (array_reverse(preg_split('/\r?\n/', trim((string)$stdout))) as $line) {
+            $j = json_decode($line, true);
+            if (is_array($j) && ($j['type'] ?? '') === 'result') { $decoded = $j; break; }
+        }
         if (!is_array($decoded)) {
-            return ['data' => ['error' => ['message' => 'CLI returned non-JSON output']], 'http_code' => 500, 'error' => 'non-JSON CLI output'];
+            return ['data' => ['error' => ['message' => 'CLI returned no result']], 'http_code' => 500, 'error' => 'no result in CLI output'];
         }
 
         return ['data' => $decoded, 'http_code' => 200, 'error' => null];
     }
 
-    /**
-     * Writes the images / PDFs to temporary files for the CLI to Read. Returns [paths, the line for the prompt].
-     * Leftovers older than an hour (a run that died) are removed here too.
-     */
-    private function writeAttachments(array $images): array {
-        if (!$images) return [[], ''];
-        $dir = (DIRECTORY_SEPARATOR === '\\' ? 'C:\\Windows\\Temp' : rtrim(sys_get_temp_dir(), '/')) . DIRECTORY_SEPARATOR . 'aicore_claude_cli_files';
-        if (!is_dir($dir)) @mkdir($dir, 0755, true);
-        foreach (glob($dir . DIRECTORY_SEPARATOR . 'att_*') ?: [] as $old) {
-            if (is_file($old) && filemtime($old) < time() - 3600) @unlink($old);
-        }
-        $ext = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/gif' => 'gif', 'image/webp' => 'webp', 'application/pdf' => 'pdf'];
-        $files = [];
+    /** The pictures / PDFs as message content blocks (base64), in order. */
+    private function attachmentBlocks(array $images): array {
+        $blocks = [];
         foreach ($images as $img) {
-            $data = base64_decode((string)($img['data'] ?? ''), true);
-            if ($data === false || $data === '') continue;
-            $path = $dir . DIRECTORY_SEPARATOR . 'att_' . bin2hex(random_bytes(8)) . '.' . ($ext[$img['media_type'] ?? ''] ?? 'jpg');
-            if (file_put_contents($path, $data) !== false) $files[] = $path;
+            $type = (string)($img['media_type'] ?? 'image/jpeg');
+            $data = (string)($img['data'] ?? '');
+            if ($data === '') continue;
+            $blocks[] = ['type' => $type === 'application/pdf' ? 'document' : 'image',
+                         'source' => ['type' => 'base64', 'media_type' => $type, 'data' => $data]];
         }
-        if (!$files) return [[], ''];
-        $note = (count($files) === 1 ? 'One file is attached' : count($files) . ' files are attached, in this order')
-              . '. Open each with the Read tool and look at it before answering:' . "\n- " . implode("\n- ", $files);
-        return [$files, $note];
+        return $blocks;
     }
 }

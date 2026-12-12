@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PORTS = {"voice": 8765, "feel": 8766, "sfx": 8767, "dictation": 8768}      # each service's port, on this computer only (also AI_LOCAL_SERVICE_PORTS in includes/config.php)
+PORTS = {"voice": 8765, "feel": 8766, "sfx": 8767, "dictation": 8768, "talk": 8769}      # each service's port, on this computer only (also AI_LOCAL_SERVICE_PORTS in includes/config.php)
 VOICES = (PORTS["voice"], PORTS["feel"])                # the voice services (they may share the card with each other)
 
 

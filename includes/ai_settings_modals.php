@@ -29,7 +29,7 @@ function getAISettingsModalsHTML() {
     $html = '';
 
     // Include the common AI JavaScript file
-    $html .= '<script src="/ai/common/common_ai.js"></script>' . "\n";
+    $html .= '<script src="/ai/common/common_ai.js?v=' . @filemtime(__DIR__ . '/../common/common_ai.js') . '"></script>' . "\n";
 
     // Include the modals
     $html .= getAPIKeysModal();

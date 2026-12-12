@@ -3,743 +3,641 @@
  * Frontend JavaScript
  */
 
+const AIUSAGE_URL = '/ai/admin/aicentral_usageCode.php';
+const AIUSAGE_EXTRA = { feature: '', model: '', user: '', status: 'success', cost: '', tokens: '' };     // this page's own filters, as they start
+// chart colours, in their fixed order; the last is "All others"
+const AIUSAGE_COLORS = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2'];
+const AIUSAGE_OTHERS = '#a9b0b7';
+
+// what the Breakdown can show and split by
+const AIUSAGE_MEASURES = {
+    billed: { name: 'Billed cost', format: v => aiUsage_money(v) },
+    cli: { name: 'Claude CLI, not billed', format: v => aiUsage_money(v) },
+    requests: { name: 'Requests', format: v => aiUsage_formatNumber(v) },
+    tokens: { name: 'Tokens', format: v => aiUsage_short(v) },
+    time: { name: 'Time worked', format: v => aiUsage_duration(v) }
+};
+const AIUSAGE_GROUPS = { program: 'App', feature: 'Feature', model: 'Model', provider: 'Provider', user: 'User', day: 'Day' };
+
 let aiUsage_data = {
     charts: {},
+    colors: {},             // a thing keeps its colour while the page is open
     currentPage: 1,
     pageSize: 50,
     totalRecords: 0,
-    filters: {}
+    choices: { users: [], models: [], features: [] },
+    extra: { ...AIUSAGE_EXTRA }
+};
+let aiUsage_filter = null;  // the time, apps and providers (common/usageFilter.js)
+
+// the two Breakdowns (everything, and the models on this server); next = where a tap on a row goes
+const aiUsage_explorers = {
+    breakdown: {
+        tab: 'breakdown', box: 'explorer-all', isLocal: false, measure: 'billed', group: 'program',
+        measures: ['billed', 'cli', 'requests', 'tokens'],
+        groups: ['program', 'feature', 'model', 'provider', 'user', 'day'],
+        next: { program: 'feature', feature: 'model', model: 'details', provider: 'model', user: 'program', day: 'program' }
+    },
+    local: {
+        tab: 'local', box: 'explorer-local', isLocal: true, measure: 'time', group: 'model',
+        measures: ['time', 'requests'],
+        groups: ['model', 'program', 'feature', 'day'],
+        next: { model: 'feature', program: 'feature', feature: 'details', day: 'model' }
+    }
 };
 
-/**
- * Initialize page
- */
-document.addEventListener('DOMContentLoaded', function() {
-    aiUsage_init();
-});
+document.addEventListener('DOMContentLoaded', aiUsage_init);
 
 /**
- * Initialize usage analysis
+ * Initialize the page: filters as they were left, the tab in the address (?tab=breakdown&by=feature), then its data
  */
-function aiUsage_init() {
-    // Load filter dropdowns
-    aiUsage_loadUsers();
-    aiUsage_loadProviders();
-    aiUsage_loadModels();
-    aiUsage_loadFeatures();
+async function aiUsage_init() {
+    try {
+        const saved = JSON.parse(localStorage.getItem('aiUsage_filters')) || {};
+        Object.keys(AIUSAGE_EXTRA).forEach(key => { if (key in saved) aiUsage_data.extra[key] = saved[key]; });
+    } catch (e) { /* none saved */ }
 
-    // Set up date range toggle
-    const paidOnly = document.getElementById('filter-paid-only');     // "Paid only": on unless turned off (shared with the dashboard)
-    paidOnly.checked = aiCentral_paidOnly();
-    paidOnly.addEventListener('change', () => aiUsage_applyFilters());
-    document.getElementById('filter-program').addEventListener('change', () => aiUsage_showFeatures());   // its features only
-    document.getElementById('filter-daterange').addEventListener('change', function() {
-        const customRange = document.getElementById('custom-date-range');
-        const customRangeTo = document.getElementById('custom-date-range-to');
-        if (this.value === 'custom') {
-            customRange.style.display = 'block';
-            customRangeTo.style.display = 'block';
-        } else {
-            customRange.style.display = 'none';
-            customRangeTo.style.display = 'none';
+    aiUsage_filter = aiCentral_usageFilter({
+        storageKey: 'aiUsage_periodFilters',
+        defaultPeriod: '7d',
+        fixedKind: () => aiUsage_tab() === 'local' ? 'local' : '',
+        onChange: () => aiUsage_changed(),
+        extra: {
+            isSet: () => Object.keys(AIUSAGE_EXTRA).some(key => aiUsage_data.extra[key] !== AIUSAGE_EXTRA[key]),
+            clear: () => { aiUsage_data.extra = { ...AIUSAGE_EXTRA }; }
         }
     });
-
-    // Set up tab change listeners
-    document.querySelectorAll('#usage-tabs button[data-bs-toggle="tab"]').forEach(tab => {
-        tab.addEventListener('shown.bs.tab', function(event) {
-            // Keep the URL in sync with the active tab so a refresh or a
-            // shared/bookmarked link lands directly on this tab.
-            aiUsage_updateTabUrl(event.target.id);
-            aiUsage_loadData();
-        });
-    });
-
-    // Restore filters from localStorage
-    aiUsage_restoreFilters();
-
-    // If the URL points at a specific tab (e.g. ?tab=trends), open it before
-    // we load data so the right tab's data is what gets fetched.
-    aiUsage_restoreTabFromUrl();
-
-    // Load initial data
-    aiUsage_applyFilters();
-}
-
-/**
- * Write the active tab into the URL as ?tab=<slug>.
- * Slug is the tab button id minus the "-tab" suffix (e.g. by-feature-tab -> by-feature).
- * Overview is the default, so its param is removed to keep the URL clean.
- */
-function aiUsage_updateTabUrl(tabButtonId) {
-    if (!tabButtonId) return;
-    const slug = tabButtonId.replace(/-tab$/, '');
-    const url = new URL(window.location);
-    if (slug === 'overview') {
-        url.searchParams.delete('tab');
-    } else {
-        url.searchParams.set('tab', slug);
-    }
-    window.history.replaceState({}, '', url);
-    console.log('[aiUsage] active tab ->', slug);
-}
-
-/**
- * On page load, read ?tab=<slug> from the URL and activate that tab.
- */
-function aiUsage_restoreTabFromUrl() {
-    const slug = new URLSearchParams(window.location.search).get('tab');
-    if (!slug) return;
-    const btn = document.getElementById(slug + '-tab');
-    if (!btn) {
-        console.log('[aiUsage] unknown tab in URL, ignoring:', slug);
+    const choices = await fetch(AIUSAGE_URL, { method: 'POST', body: new URLSearchParams({ action: 'getFilters' }) })
+        .then(response => response.json()).catch(() => ({}));
+    if (!choices.success) {
+        showAlert('Could not load the page. Try again.', 'Usage Analysis', 'error');
         return;
     }
-    // Show the tab without firing the data load here; aiUsage_applyFilters()
-    // runs right after init and loads data for whatever tab is active.
-    bootstrap.Tab.getOrCreateInstance(btn).show();
-    console.log('[aiUsage] restored tab from URL ->', slug);
-}
+    aiUsage_data.choices = choices;
+    aiUsage_filter.start(choices);
 
-/**
- * Load users for filter dropdown
- */
-async function aiUsage_loadUsers() {
-    try {
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({ action: 'getUsers' })
-        });
-
-        const data = await response.json();
-        if (data.success) {
-            const select = document.getElementById('filter-user');
-            data.users.forEach(user => {
-                const option = document.createElement('option');
-                option.value = user.user_id;
-                option.textContent = user.user_name || user.user_id;
-                select.appendChild(option);
-            });
-        }
-    } catch (error) {
-        console.error('Error loading users:', error);
-    }
-}
-
-/**
- * Load providers for filter dropdown
- */
-async function aiUsage_loadProviders() {
-    try {
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({ action: 'getProviders' })
-        });
-
-        const data = await response.json();
-        if (data.success) {
-            const select = document.getElementById('filter-provider');
-            data.providers.forEach(provider => {
-                const option = document.createElement('option');
-                option.value = provider.provider_id;
-                option.textContent = provider.provider_name;
-                select.appendChild(option);
-            });
-        }
-    } catch (error) {
-        console.error('Error loading providers:', error);
-    }
-}
-
-/**
- * Load models for filter dropdown
- */
-async function aiUsage_loadModels() {
-    try {
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({ action: 'getModels' })
-        });
-
-        const data = await response.json();
-        if (data.success) {
-            const select = document.getElementById('filter-model');
-            data.models.forEach(model => {
-                const option = document.createElement('option');
-                option.value = model.model_id;
-                option.textContent = model.model_display_name;
-                select.appendChild(option);
-            });
-        }
-    } catch (error) {
-        console.error('Error loading models:', error);
-    }
-}
-
-/**
- * Load features for filter dropdown
- */
-async function aiUsage_loadFeatures() {
-    try {
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({ action: 'getFeatures' })
-        });
-
-        const data = await response.json();
-        if (data.success) {
-            aiUsage_data.features = data.features;
-            aiUsage_showFeatures();
-        }
-    } catch (error) {
-        console.error('Error loading features:', error);
-    }
-}
-
-/**
- * The Feature list: only the chosen program's features (every program's when none is chosen). A feature that is not
- * in the chosen program is cleared.
- */
-function aiUsage_showFeatures() {
-    const select = document.getElementById('filter-feature');
-    const program = document.getElementById('filter-program').value;
-    const keep = select.value || (aiUsage_data.filters.feature ?? '');
-    select.innerHTML = '<option value="">All Features</option>';
-    (aiUsage_data.features || []).filter(f => !program || f.program_id === program).forEach(feature => {
-        const option = document.createElement('option');
-        option.value = feature.feature_code;
-        option.textContent = program ? feature.feature_name : feature.feature_name + ' (' + feature.program_id + ')';
-        select.appendChild(option);
+    Object.keys(AIUSAGE_EXTRA).forEach(key => document.getElementById('filter-' + key).addEventListener('change', e => {
+        aiUsage_data.extra[key] = e.target.value;
+        aiUsage_changed();
+    }));
+    document.querySelectorAll('.usage-info').forEach(button =>
+        button.addEventListener('click', () => showAlert(button.dataset.info, button.dataset.title)));
+    document.querySelectorAll('[data-open]').forEach(tile => tile.addEventListener('click', () => {
+        const [tab, measure] = tile.dataset.open.split(':');
+        if (tab === 'local-details') aiUsage_go('details', aiUsage_onlyLocal);
+        else aiUsage_go(tab, () => { if (measure) aiUsage_explorers.breakdown.measure = measure; });
+    }));
+    Object.values(aiUsage_explorers).forEach(aiUsage_startExplorer);
+    document.getElementById('outliers-tab-pane').addEventListener('click', e => {
+        const user = e.target.closest('[data-user]');
+        if (user) aiUsage_go('details', () => { aiUsage_data.extra.user = user.dataset.user; });
     });
-    select.value = [...select.options].some(o => o.value === keep) ? keep : '';
-}
 
-/**
- * Apply filters and reload data
- */
-function aiUsage_applyFilters() {
-    aiUsage_data.currentPage = 1;
-    aiUsage_collectFilters();
-    // Save filters to localStorage
-    localStorage.setItem('aiUsage_filters', JSON.stringify(aiUsage_data.filters));
+    // where the person was: this page in the browser's history (Back, Refresh), or else the last visit
+    const before = history.state && history.state.usage;
+    let view = before;
+    if (!view) try { view = JSON.parse(localStorage.getItem('aiUsage_view')); } catch (e) { /* none saved */ }
+    aiUsage_takeView(view || {});
+    if (before) {
+        aiUsage_data.extra = { ...AIUSAGE_EXTRA, ...before.extra };
+        aiUsage_filter.set(before.filter, true);
+    }
+
+    // a tab in the address comes first; the old By Feature, By User... tabs are the Breakdown split that way
+    const address = new URLSearchParams(location.search);
+    let tab = address.get('tab') || (view && view.tab) || 'overview', by = address.get('by');
+    if (tab.startsWith('by-')) {
+        by = tab.slice(3);
+        tab = 'breakdown';
+    }
+    if (!document.getElementById(tab + '-tab')) tab = 'overview';
+    if (aiUsage_explorers[tab] && aiUsage_explorers[tab].groups.includes(by)) aiUsage_explorers[tab].group = by;
+    aiUsage_showTab(tab);
+
+    document.querySelectorAll('#usage-tabs button').forEach(button => button.addEventListener('click', () => {
+        const tab = button.id.replace(/-tab$/, '');
+        if (tab === aiUsage_tab()) return;
+        aiUsage_remember();
+        aiUsage_showTab(tab);
+        aiUsage_remember(true);
+        aiUsage_loadData();
+    }));
+    window.addEventListener('popstate', e => { if (e.state && e.state.usage) aiUsage_restore(e.state.usage); });
+    aiUsage_remember();
     aiUsage_loadData();
 }
 
+/** The open tab: overview, breakdown, local, trends, outliers or details */
+function aiUsage_tab() {
+    return document.querySelector('#usage-tabs .nav-link.active').id.replace(/-tab$/, '');
+}
+
+/** Opens a tab (the caller loads it) */
+function aiUsage_showTab(tab) {
+    document.querySelectorAll('#usage-tabs button').forEach(button => {
+        const on = button.id === tab + '-tab';
+        button.classList.toggle('active', on);
+        button.setAttribute('aria-selected', on);
+        document.getElementById(button.getAttribute('aria-controls')).classList.toggle('active', on);
+    });
+}
+
+/** What the Breakdowns show and the page of requests, as they were left */
+function aiUsage_takeView({ explorers = {}, page = 1 }) {
+    Object.entries(aiUsage_explorers).forEach(([key, explorer]) => {
+        const { measure, group } = explorers[key] || {};
+        if (explorer.measures.includes(measure)) explorer.measure = measure;
+        if (explorer.groups.includes(group)) explorer.group = group;
+    });
+    aiUsage_data.currentPage = page;
+}
+
 /**
- * Collect current filter values
+ * Remembers where the person is: the tab in the address, everything in the browser's history (Back returns to it), and
+ * the tab, the Breakdowns and the page in this browser for the next visit (the filters are saved as they change)
  */
-function aiUsage_collectFilters() {
-    aiUsage_data.filters = {
-        dateRange: document.getElementById('filter-daterange').value,
-        dateFrom: document.getElementById('filter-date-from').value,
-        dateTo: document.getElementById('filter-date-to').value,
-        user: document.getElementById('filter-user').value,
-        program: document.getElementById('filter-program').value,
-        provider: document.getElementById('filter-provider').value,
-        model: document.getElementById('filter-model').value,
-        feature: document.getElementById('filter-feature').value,
-        status: document.getElementById('filter-status').value,
-        cost: document.getElementById('filter-cost').value,
-        tokens: document.getElementById('filter-tokens').value,
-        paid_only: document.getElementById('filter-paid-only').checked ? '1' : ''
+function aiUsage_remember(isNew = false) {
+    const tab = aiUsage_tab(), explorer = aiUsage_explorers[tab], url = new URL(location.href);
+    url.search = '';
+    if (tab !== 'overview') url.searchParams.set('tab', tab);
+    if (explorer) url.searchParams.set('by', explorer.group);
+    const view = {
+        tab,
+        page: aiUsage_data.currentPage,
+        explorers: Object.fromEntries(Object.entries(aiUsage_explorers).map(([key, x]) => [key, { measure: x.measure, group: x.group }]))
     };
-    aiCentral_paidOnly(document.getElementById('filter-paid-only').checked);   // the same switch on the dashboard
+    history[isNew ? 'pushState' : 'replaceState']({ usage: { ...view, filter: aiUsage_filter.values(), extra: { ...aiUsage_data.extra } } }, '', url);
+    try { localStorage.setItem('aiUsage_view', JSON.stringify(view)); } catch (e) { /* not remembered */ }
 }
 
-/**
- * Toggle advanced filters visibility
- */
-function aiUsage_toggleAdvancedFilters() {
-    const advancedFilters = document.getElementById('advanced-filters');
-    const toggleBtn = document.getElementById('btn-toggle-filters');
-    const icon = toggleBtn.querySelector('i');
-
-    if (advancedFilters.style.display === 'none') {
-        advancedFilters.style.display = 'block';
-        icon.className = 'bi bi-chevron-up';
-        toggleBtn.innerHTML = '<i class="bi bi-chevron-up"></i> Less Filters';
-        console.log('Advanced filters expanded');
-    } else {
-        advancedFilters.style.display = 'none';
-        icon.className = 'bi bi-chevron-down';
-        toggleBtn.innerHTML = '<i class="bi bi-chevron-down"></i> More Filters';
-        console.log('Advanced filters collapsed');
-    }
-}
-
-/**
- * Reset all filters
- */
-function aiUsage_resetFilters() {
-    document.getElementById('filter-daterange').value = 'last7days';
-    document.getElementById('filter-date-from').value = '';
-    document.getElementById('filter-date-to').value = '';
-    document.getElementById('filter-user').value = '';
-    document.getElementById('filter-program').value = '';
-    document.getElementById('filter-provider').value = '';
-    document.getElementById('filter-model').value = '';
-    document.getElementById('filter-feature').value = '';
-    document.getElementById('filter-status').value = 'success';
-    document.getElementById('filter-cost').value = '';
-    document.getElementById('filter-tokens').value = '';
-    document.getElementById('filter-paid-only').checked = true;
-
-    document.getElementById('custom-date-range').style.display = 'none';
-    document.getElementById('custom-date-range-to').style.display = 'none';
-
-    // Clear localStorage
-    localStorage.removeItem('aiUsage_filters');
-
-    aiUsage_applyFilters();
-}
-
-/**
- * Restore filters from localStorage
- */
-function aiUsage_restoreFilters() {
-    const saved = localStorage.getItem('aiUsage_filters');
-    if (saved) {
-        try {
-            const filters = JSON.parse(saved);
-            if (filters.dateRange) document.getElementById('filter-daterange').value = filters.dateRange;
-            if (filters.dateFrom) document.getElementById('filter-date-from').value = filters.dateFrom;
-            if (filters.dateTo) document.getElementById('filter-date-to').value = filters.dateTo;
-            if (filters.user) document.getElementById('filter-user').value = filters.user;
-            if (filters.program) document.getElementById('filter-program').value = filters.program;
-            if (filters.provider) document.getElementById('filter-provider').value = filters.provider;
-            if (filters.model) document.getElementById('filter-model').value = filters.model;
-            if (filters.feature) document.getElementById('filter-feature').value = filters.feature;
-            if (filters.status) document.getElementById('filter-status').value = filters.status;
-            if (filters.cost) document.getElementById('filter-cost').value = filters.cost;
-            if (filters.tokens) document.getElementById('filter-tokens').value = filters.tokens;
-
-            // Show custom date range if needed
-            if (filters.dateRange === 'custom') {
-                document.getElementById('custom-date-range').style.display = 'block';
-                document.getElementById('custom-date-range-to').style.display = 'block';
-            }
-        } catch (e) {
-            console.error('Error restoring filters:', e);
-        }
-    }
-}
-
-/**
- * Refresh data
- */
-function aiUsage_refreshData() {
+/** Back (or Forward): everything as it was */
+function aiUsage_restore(state) {
+    aiUsage_data.extra = { ...state.extra };
+    aiUsage_takeView(state);
+    aiUsage_showTab(state.tab);
+    aiUsage_filter.set(state.filter, true);
+    aiUsage_remember();
     aiUsage_loadData();
 }
 
+/** Goes somewhere from a number: changes the filters and opens the tab; Back returns */
+function aiUsage_go(tab, change = () => {}) {
+    aiUsage_remember();
+    change();
+    aiUsage_showTab(tab);
+    aiUsage_changed(true);
+    window.scrollTo({ top: 0 });
+}
+
+/** A filter changed: remember it and load the open tab again */
+function aiUsage_changed(isNew = false) {
+    aiUsage_data.currentPage = 1;
+    aiUsage_renderExtra();
+    aiUsage_remember(isNew);
+    aiUsage_loadData();
+}
+
+/** Leaves in only the models on this server */
+function aiUsage_onlyLocal() {
+    aiUsage_filter.set({ hideKinds: ['api', 'cli'] }, true);
+}
+
 /**
- * Load all data
+ * This page's own filters as they are set: only the features of the apps left in and the models of the providers left in
+ */
+function aiUsage_renderExtra() {
+    const extra = aiUsage_data.extra, choices = aiUsage_data.choices;
+    const apps = aiUsage_filter.shown('apps').map(a => a.id), providers = aiUsage_filter.shown('providers').map(p => p.id);
+    const fill = (key, all, list, name) => {
+        if (!list.some(x => String(x.id) === String(extra[key])) && !(key === 'model' && aiUsage_tab() === 'local')) extra[key] = '';
+        document.getElementById('filter-' + key).innerHTML = `<option value="">${all}</option>`
+            + list.map(x => `<option value="${aiUsage_escapeHtml(String(x.id))}">${aiUsage_escapeHtml(name(x))}</option>`).join('');
+    };
+    fill('feature', 'All features', choices.features.filter(f => apps.includes(f.program_id)), f => apps.length === 1 ? f.name : `${f.name} (${f.sub})`);
+    const sameName = m => choices.models.filter(x => x.name === m.name).length > 1;
+    const provider = m => (choices.providers.find(p => p.id === Number(m.provider_id)) || { name: '' }).name;
+    fill('model', 'All models', choices.models.filter(m => providers.includes(Number(m.provider_id))), m => sameName(m) ? `${m.name} (${provider(m)})` : m.name);
+    fill('user', 'All users', choices.users, u => u.name);
+    Object.keys(AIUSAGE_EXTRA).forEach(key => {
+        const select = document.getElementById('filter-' + key);
+        select.value = aiUsage_extra()[key];
+        select.classList.toggle('usage-set', select.value !== '');       // a phone gives a chosen name the whole line
+    });
+    const more = ['user', 'status', 'cost', 'tokens'].filter(key => extra[key] !== AIUSAGE_EXTRA[key]).length;
+    document.getElementById('filter-more-button').textContent = more ? `More (${more} set)` : 'More';
+
+    aiUsage_filter.render();
+    try { localStorage.setItem('aiUsage_filters', JSON.stringify(extra)); } catch (e) { /* not remembered */ }
+}
+
+/** This page's own filters as they apply: on Local models, a model that is not local waits for the other tabs */
+function aiUsage_extra() {
+    const extra = { ...aiUsage_data.extra };
+    const model = aiUsage_data.choices.models.find(m => String(m.id) === String(extra.model));
+    if (aiUsage_tab() === 'local' && model && !aiUsage_data.choices.providers.some(p => p.local && p.id === Number(model.provider_id))) extra.model = '';
+    return extra;
+}
+
+/** What every request sends: all the filters */
+function aiUsage_params() {
+    return { ...aiUsage_filter.params(), ...aiUsage_extra() };
+}
+
+/**
+ * Asks the back end, with the filters. An answer that comes back after they changed is dropped (null), so a slow older
+ * one never replaces the newer.
+ */
+async function aiUsage_post(action, more = {}) {
+    const sent = JSON.stringify(aiUsage_params());
+    try {
+        const response = await fetch(AIUSAGE_URL, { method: 'POST', body: new URLSearchParams({ action, ...aiUsage_params(), ...more }) });
+        const data = await response.json();
+        if (sent !== JSON.stringify(aiUsage_params())) return null;
+        if (data.success) return data;
+        throw new Error(data.error);
+    } catch (error) {
+        console.error('Usage Analysis, ' + action + ':', error);
+        showNotification('Could not load part of the page. Try Refresh.', 'error');
+        return null;
+    }
+}
+
+/**
+ * Load the open tab
  */
 async function aiUsage_loadData() {
-    // Get the currently active tab
-    const activeTab = document.querySelector('#usage-tabs .nav-link.active');
-    const activeTabId = activeTab ? activeTab.id : 'overview-tab';
+    const turn = aiUsage_data.turn = (aiUsage_data.turn || 0) + 1;
+    const tab = aiUsage_tab();
+    aiUsage_renderExtra();
+    document.getElementById(tab + '-tab-pane').classList.add('usage-loading');
+    await {
+        overview: aiUsage_loadOverview,
+        breakdown: () => aiUsage_loadExplorer(aiUsage_explorers.breakdown),
+        local: aiUsage_loadLocal,
+        trends: aiUsage_loadTrends,
+        outliers: aiUsage_loadOutliers,
+        details: aiUsage_loadUsageTable
+    }[tab]();
+    if (turn === aiUsage_data.turn) document.querySelectorAll('.usage-loading').forEach(pane => pane.classList.remove('usage-loading'));
+}
 
-    // Load data based on active tab
-    switch(activeTabId) {
-        case 'overview-tab':
-            await Promise.all([
-                aiUsage_loadSummary(),
-                aiUsage_loadCharts(),
-                aiUsage_loadUsageTable()
-            ]);
-            break;
-        case 'by-feature-tab':
-            await aiUsage_loadByFeatureData();
-            break;
-        case 'by-user-tab':
-            await aiUsage_loadByUserData();
-            break;
-        case 'by-model-tab':
-            await aiUsage_loadByModelData();
-            break;
-        case 'by-program-tab':
-            await aiUsage_loadByProgramData();
-            break;
-        case 'outliers-tab':
-            await aiUsage_loadOutliersData();
-            break;
-        case 'trends-tab':
-            await aiUsage_loadTrendsData();
-            break;
-        case 'details-tab':
-            await aiUsage_loadUsageTable();
-            break;
-        default:
-            await Promise.all([
-                aiUsage_loadSummary(),
-                aiUsage_loadCharts(),
-                aiUsage_loadUsageTable()
-            ]);
-    }
+/** A tile's number and the small line under it */
+function aiUsage_tile(id, value, note = '') {
+    document.getElementById(id).textContent = value;
+    document.getElementById(id + '-note').textContent = note;
+}
+
+/** "3 users", "1 user" */
+function aiUsage_count(number, one, many = one + 's') {
+    return `${aiUsage_formatNumber(number)} ${Number(number) === 1 ? one : many}`;
+}
+
+/** "$0.02 a request, 12 requests" */
+function aiUsage_each(cost, requests) {
+    return requests ? `${aiUsage_money(cost / requests)} a request, ${aiUsage_count(requests, 'request')}` : '';
+}
+
+/** "1.2M in, 34K out, 5.6M cached" */
+function aiUsage_tokenParts(r) {
+    return `${aiUsage_short(r.input_tokens)} in, ${aiUsage_short(r.output_tokens)} out` + (r.cache_tokens ? `, ${aiUsage_short(r.cache_tokens)} cached` : '');
 }
 
 /**
- * Load summary statistics
+ * Overview: the totals, and the charts (each a Breakdown)
  */
-async function aiUsage_loadSummary() {
-    try {
-        const params = new URLSearchParams({ action: 'getSummary' });
-        Object.entries(aiUsage_data.filters).forEach(([key, value]) => {
-            if (value) params.append(key, value);
-        });
-
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: params
-        });
-
-        const data = await response.json();
-        if (data.success) {
-            const summary = data.summary;
-            document.getElementById('summary-total-requests').textContent =
-                aiUsage_formatNumber(summary.totalRequests);
-            document.getElementById('summary-total-cost').textContent =
-                '$' + parseFloat(summary.totalCost).toFixed(4);
-            document.getElementById('summary-total-tokens').textContent =
-                aiUsage_formatNumber(summary.totalTokens);
-            document.getElementById('summary-avg-response').textContent =
-                aiUsage_formatResponseTime(summary.avgResponse);
-        }
-    } catch (error) {
-        console.error('Error loading summary:', error);
-    }
-}
-
-/**
- * Load charts
- */
-async function aiUsage_loadCharts() {
-    await Promise.all([
-        aiUsage_loadUsageOverTimeChart(),
-        aiUsage_loadCostByProviderChart(),
-        aiUsage_loadTopUsersChart(),
-        aiUsage_loadTopProgramsChart()
+async function aiUsage_loadOverview() {
+    const [summary, apps, days, providers, programs, users] = await Promise.all([
+        aiUsage_post('getSummary'),
+        aiUsage_post('getBreakdown', { group: 'program', measure: 'billed' }),
+        aiUsage_post('getBreakdown', { group: 'day', measure: 'requests' }),
+        aiUsage_post('getBreakdown', { group: 'provider', measure: 'billed' }),
+        aiUsage_post('getBreakdown', { group: 'program', measure: 'requests' }),
+        aiUsage_post('getBreakdown', { group: 'user', measure: 'requests' })
     ]);
+    if (summary) {
+        const s = summary.summary;
+        aiUsage_tile('summary-billed', aiUsage_money(s.api_cost), aiUsage_each(s.api_cost, s.api_requests));
+        aiUsage_tile('summary-cli', aiUsage_money(s.cli_cost), aiUsage_each(s.cli_cost, s.cli_requests));
+        aiUsage_tile('summary-local', aiUsage_duration(s.local_ms), `worked, ${aiUsage_count(s.local_requests, 'request')}`);
+        aiUsage_tile('summary-requests', aiUsage_formatNumber(s.requests),
+            [s.users ? aiUsage_count(s.users, 'user') : '', s.failed ? `${aiUsage_formatNumber(s.failed)} failed` : ''].filter(Boolean).join(', '));
+        aiUsage_tile('summary-tokens', aiUsage_short(s.input_tokens + s.output_tokens), aiUsage_tokenParts(s));
+        aiUsage_tile('summary-response', s.avg_ms ? aiUsage_formatResponseTime(s.avg_ms) : '');
+    }
+    if (apps) aiUsage_stackChart('chart-cost-overtime', apps);
+    if (days) aiUsage_stackChart('chart-usage-overtime', days);
+    if (providers) aiUsage_rankChart('chart-cost-provider', providers, providers.rows.filter(r => r.api_cost > 0), 'api_cost');
+    if (programs) aiUsage_rankChart('chart-top-programs', programs, programs.rows.slice(0, 10), 'requests');
+    if (users) aiUsage_rankChart('chart-top-users', users, users.rows.slice(0, 10), 'requests');
+}
+
+/** Draws a chart in place of the one before */
+function aiUsage_chart(id, config) {
+    if (aiUsage_data.charts[id]) aiUsage_data.charts[id].destroy();
+    config.options = { responsive: true, maintainAspectRatio: false, animation: false, ...config.options };
+    aiUsage_data.charts[id] = new Chart(document.getElementById(id), config);
+}
+
+/** A thing's colour: the same one while the page is open, different from the others in its chart */
+function aiUsage_color(group, key, taken) {
+    if (key === '') return group === 'day' ? AIUSAGE_COLORS[0] : AIUSAGE_OTHERS;
+    const colors = aiUsage_data.colors[group] = aiUsage_data.colors[group] || {};
+    if (!colors[key] || taken.includes(colors[key])) {
+        const free = AIUSAGE_COLORS.filter(c => !taken.includes(c));
+        colors[key] = free.find(c => !Object.values(colors).includes(c)) || free[0];
+    }
+    return colors[key];
+}
+
+/** A Breakdown over time: stacked bars, the biggest apart */
+function aiUsage_stackChart(id, { group, measure, chart }) {
+    const format = AIUSAGE_MEASURES[measure].format, taken = [];
+    // time: the scale goes up in whole steps of minutes or hours
+    const highest = Math.max(0, ...chart.steps.map((s, i) => chart.series.reduce((sum, x) => sum + x.values[i], 0)));
+    const timeStep = measure === 'time' ? [1, 5, 10, 15, 30, 60, 120, 300, 600, 1440, 3000, 6000].map(minutes => minutes * 60000).find(step => highest / step <= 6) : undefined;
+    aiUsage_chart(id, {
+        type: 'bar',
+        data: {
+            labels: chart.steps.map(s => aiCentral_chartLabel(s, chart.step)),
+            datasets: chart.series.map(s => {
+                const color = aiUsage_color(group, s.key, taken);
+                taken.push(color);
+                return { label: s.name || AIUSAGE_MEASURES[measure].name, data: s.values, backgroundColor: color, borderColor: '#fff', borderWidth: { top: 1 }, maxBarThickness: 36 };
+            })
+        },
+        options: {
+            interaction: { mode: 'index', intersect: false },
+            plugins: {
+                legend: { display: chart.series.length > 1, position: 'bottom', labels: { boxWidth: 12 } },
+                tooltip: {
+                    filter: item => item.parsed.y > 0,
+                    callbacks: {
+                        label: c => ` ${c.dataset.label}: ${format(c.parsed.y)}`,
+                        footer: items => items.length > 1 ? 'Total: ' + format(items.reduce((sum, i) => sum + i.parsed.y, 0)) : ''
+                    }
+                }
+            },
+            scales: {
+                x: { stacked: true, grid: { display: false } },
+                y: { stacked: true, beginAtZero: true, ticks: { callback: aiUsage_tick(format), maxTicksLimit: 8, stepSize: timeStep } }
+            }
+        }
+    });
+}
+
+/** The biggest ones as bars, one under the other; a tap opens that one in the Breakdown */
+function aiUsage_rankChart(id, { group, measure }, rows, field) {
+    const format = AIUSAGE_MEASURES[measure].format;
+    document.getElementById(id).closest('.usage-section').style.display = rows.length ? '' : 'none';
+    // long names take two or three lines, and the chart is tall enough for them
+    const labels = rows.map(r => r.name.match(/.{1,18}(?=\s|$)|\S+/g).map(line => line.trim()));
+    const lines = Math.max(1, ...labels.map(l => l.length));
+    document.getElementById(id).parentElement.style.height = Math.max(280, rows.length * (lines * 15 + 4) + 40) + 'px';
+    aiUsage_chart(id, {
+        type: 'bar',
+        data: { labels, datasets: [{ data: rows.map(r => r[field]), backgroundColor: AIUSAGE_COLORS[0], borderRadius: 4, maxBarThickness: 18 }] },
+        options: {
+            indexAxis: 'y',
+            interaction: { mode: 'y', intersect: false },
+            onClick: (e, items) => { if (items.length) aiUsage_drill(aiUsage_explorers.breakdown, group, rows[items[0].index].key, measure); },
+            onHover: (e, items) => { e.native.target.style.cursor = items.length ? 'pointer' : ''; },
+            plugins: { legend: { display: false }, tooltip: { callbacks: { title: items => items.length ? rows[items[0].dataIndex].name : '', label: c => ' ' + format(c.parsed.x) } } },
+            scales: {
+                x: { beginAtZero: true, ticks: { callback: aiUsage_tick(format), maxTicksLimit: 5 } },
+                y: { grid: { display: false }, ticks: { autoSkip: false } }
+            }
+        }
+    });
+}
+
+/** A chart's scale: money gets enough decimals that no two steps read the same */
+function aiUsage_tick(format) {
+    return (v, i, ticks) => {
+        if (format !== aiUsage_money || ticks.length < 2) return format(v);
+        const step = Math.abs(ticks[1].value - ticks[0].value);
+        const decimals = [2, 3, 4, 5, 6].find(d => Math.abs(step * 10 ** d - Math.round(step * 10 ** d)) < 1e-6) || 6;
+        return '$' + v.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+    };
+}
+
+/** A line chart: lines = [{ name, values, color }]; no value = a gap */
+function aiUsage_lineChart(id, { steps, step }, lines, format) {
+    aiUsage_chart(id, {
+        type: 'line',
+        data: {
+            labels: steps.map(s => aiCentral_chartLabel(s, step)),
+            datasets: lines.map(l => ({
+                label: l.name, data: l.values, borderColor: l.color, backgroundColor: l.color, borderWidth: 2,
+                pointRadius: steps.length > 40 ? 0 : 4, pointHoverRadius: 5
+            }))
+        },
+        options: {
+            interaction: { mode: 'index', intersect: false },
+            plugins: {
+                legend: { display: lines.length > 1, position: 'bottom', labels: { boxWidth: 12 } },
+                tooltip: { callbacks: { label: c => ` ${c.dataset.label}: ${format(c.parsed.y)}` } }
+            },
+            scales: {
+                x: { grid: { display: false }, ticks: { maxTicksLimit: 10 } },
+                y: { beginAtZero: true, ticks: { callback: aiUsage_tick(format), maxTicksLimit: 6 } }
+            }
+        }
+    });
+}
+
+/** A Breakdown's controls, chart and table */
+function aiUsage_startExplorer(explorer) {
+    const box = document.getElementById(explorer.box);
+    const select = (what, label, options) => `<label class="d-flex align-items-center gap-2"><span>${label}</span>
+        <select class="form-select w-auto" data-pick="${what}">${options.map(([value, name]) => `<option value="${value}">${name}</option>`).join('')}</select></label>`;
+    box.innerHTML = `
+        <div class="d-flex flex-wrap gap-3 mb-3">
+            ${select('measure', 'Show', explorer.measures.map(m => [m, AIUSAGE_MEASURES[m].name]))}
+            ${select('group', 'by', explorer.groups.map(g => [g, AIUSAGE_GROUPS[g]]))}
+        </div>
+        <div class="usage-chart mb-4" style="height: 300px;"><canvas id="${explorer.box}-chart"></canvas></div>
+        <table class="table table-hover mb-0 usage-table"><thead class="table-light"></thead><tbody></tbody><tfoot></tfoot></table>`;
+    box.addEventListener('change', e => {
+        explorer[e.target.dataset.pick] = e.target.value;
+        aiUsage_remember();
+        aiUsage_loadData();
+    });
+    box.querySelector('tbody').addEventListener('click', e => {
+        const row = e.target.closest('tr');
+        if (row) aiUsage_drill(explorer, explorer.group, row.dataset.key, null, e.target.closest('[data-calls]') ? 'details' : undefined);
+    });
+}
+
+/** Leaves in only one app, feature, model, provider, user or day, and goes to the next step (or straight to its requests) */
+function aiUsage_drill(explorer, group, key, measure = null, to = explorer.next[group]) {
+    aiUsage_go(to === 'details' ? 'details' : explorer.tab, () => {
+        if (to === 'details' && explorer.isLocal) aiUsage_onlyLocal();
+        if (group === 'program') aiUsage_filter.set(aiUsage_filter.only('apps', key), true);
+        else if (group === 'provider') aiUsage_filter.set(aiUsage_filter.only('providers', key), true);
+        else if (group === 'day') aiUsage_filter.set({ period: 'custom', dateFrom: key, dateTo: key }, true);
+        else aiUsage_data.extra[group] = key;
+        if (to !== 'details') explorer.group = to;
+        if (measure) explorer.measure = measure;
+    });
 }
 
 /**
- * Load usage over time chart
+ * Load a Breakdown. Returns its totals.
  */
-async function aiUsage_loadUsageOverTimeChart() {
-    try {
-        const params = new URLSearchParams({ action: 'getUsageOverTime' });
-        Object.entries(aiUsage_data.filters).forEach(([key, value]) => {
-            if (value) params.append(key, value);
-        });
+async function aiUsage_loadExplorer(explorer) {
+    const box = document.getElementById(explorer.box), { group, measure } = explorer;
+    box.querySelector('[data-pick=measure]').value = measure;
+    box.querySelector('[data-pick=group]').value = group;
+    const data = await aiUsage_post('getBreakdown', { group, measure });
+    if (!data || group !== explorer.group || measure !== explorer.measure) return null;
+    aiUsage_stackChart(explorer.box + '-chart', data);
 
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: params
-        });
+    // the columns: label, value, small line under it (calls = the value opens the requests)
+    const response = r => r.avg_ms ? aiUsage_formatResponseTime(r.avg_ms) : '';
+    const requests = {
+        label: 'Requests', calls: true, value: r => aiUsage_formatNumber(r.requests),
+        small: r => [group !== 'user' && r.users ? aiUsage_count(r.users, 'user') : '', r.failed ? `<span class="text-danger">${aiUsage_formatNumber(r.failed)} failed</span>` : ''].filter(Boolean).join(', ')
+    };
+    const columns = explorer.isLocal ? [
+        { label: 'Time worked', value: r => aiUsage_duration(r.local_ms) },
+        requests,
+        { label: 'Average per request', value: response }
+    ] : [
+        { label: 'Billed', value: r => r.api_requests ? aiUsage_money(r.api_cost) : '', small: r => aiUsage_each(r.api_cost, r.api_requests) },
+        { label: 'Claude CLI, not billed', value: r => r.cli_requests ? aiUsage_money(r.cli_cost) : '', small: r => aiUsage_each(r.cli_cost, r.cli_requests) },
+        { label: 'Local, free', value: r => r.local_requests ? aiUsage_duration(r.local_ms) : '', small: r => r.local_requests ? aiUsage_count(r.local_requests, 'request') : '' },
+        requests,
+        { label: 'Tokens', more: true, value: r => r.input_tokens + r.output_tokens ? aiUsage_short(r.input_tokens + r.output_tokens) : '',
+            small: r => r.input_tokens + r.output_tokens ? `${aiUsage_tokenParts(r)}, ${aiUsage_short((r.input_tokens + r.output_tokens) / r.requests)} a request` : '' },
+        { label: 'Average response', more: true, value: response }
+    ];
+    if (group !== 'day') columns.push({ label: 'Last used', more: true, value: r => r.last_at ? `<span class="text-nowrap">${aiUsage_formatDateTime(r.last_at)}</span>` : '' });
 
-        const data = await response.json();
-        if (data.success) {
-            const ctx = document.getElementById('chart-usage-overtime');
+    const small = (text, keep) => text ? `<small${keep ? ' class="usage-keep"' : ''}>${text}</small>` : '';
+    const cells = (r, isTotal) => columns.map(c => {
+        const value = c.value(r);
+        const shown = c.calls && !isTotal ? `<button type="button" class="btn btn-sm btn-outline-secondary py-0" data-calls title="See these requests">${value}</button>` : value;
+        return `<td class="text-end${value ? '' : ' usage-none'}${c.more ? ' usage-more' : ''}" data-label="${c.label}">${shown}${small(c.small ? c.small(r) : '', c.calls)}</td>`;
+    }).join('');
+    const name = r => group === 'day'
+        ? `<span class="text-nowrap">${new Date(r.key + 'T00:00').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}</span>`
+        : aiUsage_escapeHtml(r.name);
 
-            // Destroy existing chart
-            if (aiUsage_data.charts.usageOvertime) {
-                aiUsage_data.charts.usageOvertime.destroy();
-            }
+    box.querySelector('thead').innerHTML = `<tr><th>${AIUSAGE_GROUPS[group]}</th>${columns.map(c => `<th class="text-end">${c.label}</th>`).join('')}</tr>`;
+    box.querySelector('tbody').innerHTML = data.rows.map(r => `
+        <tr data-key="${aiUsage_escapeHtml(r.key)}">
+            <td class="usage-name"><button type="button" class="usage-row-button">${name(r)} <i class="bi bi-chevron-right"></i></button>${small(group === 'day' ? '' : aiUsage_escapeHtml(r.sub))}</td>
+            ${cells(r)}
+        </tr>`).join('');
 
-            aiUsage_data.charts.usageOvertime = new Chart(ctx, {
-                type: 'line',
-                data: {
-                    labels: data.chartData.labels,
-                    datasets: [{
-                        label: 'Requests',
-                        data: data.chartData.requests,
-                        borderColor: '#0d6efd',
-                        backgroundColor: 'rgba(13, 110, 253, 0.1)',
-                        tension: 0.4,
-                        fill: true
-                    }]
-                },
-                options: {
-                    responsive: true,
-                    maintainAspectRatio: true,
-                    plugins: {
-                        legend: { display: false }
-                    },
-                    scales: {
-                        y: { beginAtZero: true }
-                    }
-                }
-            });
-        }
-    } catch (error) {
-        console.error('Error loading usage over time chart:', error);
+    const sum = {};
+    ['requests', 'failed', 'api_cost', 'cli_cost', 'api_requests', 'cli_requests', 'local_requests', 'local_ms', 'input_tokens', 'output_tokens', 'cache_tokens']
+        .forEach(key => { sum[key] = data.rows.reduce((total, r) => total + r[key], 0); });
+    sum.last_at = data.rows.map(r => r.last_at || '').sort().pop();
+    sum.avg_ms = sum.requests ? data.rows.reduce((total, r) => total + r.avg_ms * r.requests, 0) / sum.requests : 0;
+    box.querySelector('tfoot').innerHTML = data.rows.length ? `<tr><td class="usage-name">Total</td>${cells(sum, true)}</tr>` : '';
+    return sum;
+}
+
+/**
+ * Local models: AI Central's own requests to the models on this server
+ */
+async function aiUsage_loadLocal() {
+    const [sum, all] = await Promise.all([
+        aiUsage_loadExplorer(aiUsage_explorers.local),
+        aiUsage_post('getSummary', { hide_kinds: '' })
+    ]);
+    if (sum) {
+        aiUsage_tile('local-time', aiUsage_duration(sum.local_ms));
+        aiUsage_tile('local-requests', aiUsage_formatNumber(sum.requests), sum.failed ? `${aiUsage_formatNumber(sum.failed)} failed` : '');
+        aiUsage_tile('local-average', sum.requests ? aiUsage_formatResponseTime(sum.avg_ms) : '');
+        if (all && all.summary.requests) aiUsage_tile('local-share', Math.round(sum.requests * 100 / all.summary.requests) + '%', `of ${aiUsage_count(all.summary.requests, 'request')}`);
+        else aiUsage_tile('local-share', '');
     }
 }
 
 /**
- * Load cost by provider chart
+ * Trends: the averages per request, and how many there were
  */
-async function aiUsage_loadCostByProviderChart() {
-    try {
-        const params = new URLSearchParams({ action: 'getCostByProvider' });
-        Object.entries(aiUsage_data.filters).forEach(([key, value]) => {
-            if (value) params.append(key, value);
-        });
-
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: params
-        });
-
-        const data = await response.json();
-        if (data.success) {
-            const ctx = document.getElementById('chart-cost-provider');
-
-            // Destroy existing chart
-            if (aiUsage_data.charts.costProvider) {
-                aiUsage_data.charts.costProvider.destroy();
-            }
-
-            aiUsage_data.charts.costProvider = new Chart(ctx, {
-                type: 'doughnut',
-                data: {
-                    labels: data.chartData.labels,
-                    datasets: [{
-                        data: data.chartData.costs,
-                        backgroundColor: [
-                            '#0d6efd',
-                            '#198754',
-                            '#ffc107',
-                            '#dc3545',
-                            '#6c757d'
-                        ]
-                    }]
-                },
-                options: {
-                    responsive: true,
-                    maintainAspectRatio: true,
-                    plugins: {
-                        legend: { position: 'bottom' }
-                    }
-                }
-            });
-        }
-    } catch (error) {
-        console.error('Error loading cost by provider chart:', error);
-    }
+async function aiUsage_loadTrends() {
+    const result = await aiUsage_post('getTrendsData');
+    if (!result) return;
+    const d = result.data, blue = AIUSAGE_COLORS[0];
+    const cost = (id, values) => {
+        document.getElementById(id).closest('.usage-section').style.display = values.some(v => v !== null) ? '' : 'none';
+        aiUsage_lineChart(id, d, [{ name: 'Average cost', values, color: blue }], aiUsage_money);
+    };
+    cost('chart-trend-cost', d.billed);
+    cost('chart-trend-cli', d.cli);
+    aiUsage_lineChart('chart-trend-tokens', d, [{ name: 'Average tokens', values: d.tokens, color: blue }], aiUsage_short);
+    aiUsage_lineChart('chart-trend-response', d, [{ name: 'Average response', values: d.response.map(v => v === null ? null : v / 1000), color: blue }], v => +Number(v).toFixed(1) + 's');
+    aiUsage_stackChart('chart-trend-volume', { group: 'day', measure: 'requests', chart: { step: d.step, steps: d.steps, series: [{ key: '', name: '', values: d.requests }] } });
 }
 
 /**
- * Load top users chart
+ * Outliers: the users with the highest averages, and the biggest single requests
  */
-async function aiUsage_loadTopUsersChart() {
-    try {
-        const params = new URLSearchParams({ action: 'getTopUsers' });
-        Object.entries(aiUsage_data.filters).forEach(([key, value]) => {
-            if (value) params.append(key, value);
-        });
-
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: params
-        });
-
-        const data = await response.json();
-        console.log('Top Users data received:', data);
-        if (data.success) {
-            const ctx = document.getElementById('chart-top-users');
-
-            // Destroy existing chart
-            if (aiUsage_data.charts.topUsers) {
-                aiUsage_data.charts.topUsers.destroy();
-            }
-
-            console.log('Rendering Top Users chart with', data.chartData.labels.length, 'users');
-            aiUsage_data.charts.topUsers = new Chart(ctx, {
-                type: 'bar',
-                data: {
-                    labels: data.chartData.labels,
-                    datasets: [{
-                        label: 'Requests',
-                        data: data.chartData.requests,
-                        backgroundColor: '#0d6efd'
-                    }]
-                },
-                options: {
-                    responsive: true,
-                    maintainAspectRatio: true,
-                    indexAxis: 'y',
-                    plugins: {
-                        legend: { display: false }
-                    },
-                    scales: {
-                        x: { beginAtZero: true }
-                    }
-                }
-            });
-        }
-    } catch (error) {
-        console.error('Error loading top users chart:', error);
-    }
+async function aiUsage_loadOutliers() {
+    const result = await aiUsage_post('getOutliersData');
+    if (!result) return;
+    const d = result.data, text = aiUsage_escapeHtml, tokens = v => aiUsage_formatNumber(Math.round(v));
+    const table = (id, head, rows) => {
+        const box = document.getElementById(id);
+        box.innerHTML = `<table class="table table-sm table-hover mb-0"><thead class="table-light"><tr>${head.map((h, i) => `<th${i ? ' class="text-end"' : ''}>${h}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>`;
+        box.closest('.usage-section').style.display = rows.length ? '' : 'none';
+    };
+    const users = (id, list, label, format) => table(id, ['User', label, 'Requests'], list.map(r =>
+        `<tr><td>${text(r.user_name)}</td><td class="text-end fw-bold">${format(r.average)}</td><td class="text-end"><button type="button" class="btn btn-sm btn-outline-secondary py-0" data-user="${text(r.user_id)}" title="See these requests">${aiUsage_formatNumber(r.total_requests)}</button></td></tr>`));
+    const calls = (id, list, label, format) => table(id, ['Feature', label], list.map(r => `
+        <tr class="usage-call" onclick="aiUsage_showDetail(${Number(r.usage_id)})">
+            <td><button type="button" class="usage-row-button">${text(r.feature_name)} <i class="bi bi-chevron-right"></i></button><small>${text(r.program_name)}, ${text(r.user_name)}</small></td>
+            <td class="text-end fw-bold">${format(r.value)}</td>
+        </tr>`));
+    users('outliers-high-tokens-users', d.highTokenUsers, 'Average tokens', tokens);
+    users('outliers-high-cost-users', d.highCostUsers, 'Average cost', aiUsage_money);
+    users('outliers-slow-users', d.slowUsers, 'Average response', aiUsage_formatResponseTime);
+    calls('outliers-high-token-requests', d.highTokenRequests, 'Tokens', tokens);
+    calls('outliers-expensive-requests', d.expensiveRequests, 'Cost', aiUsage_money);
+    calls('outliers-expensive-cli', d.expensiveCliRequests, 'Not billed', aiUsage_money);
+    calls('outliers-slow-requests', d.slowRequests, 'Response time', aiUsage_formatResponseTime);
 }
 
 /**
- * Load top programs chart
- */
-async function aiUsage_loadTopProgramsChart() {
-    try {
-        const params = new URLSearchParams({ action: 'getTopPrograms' });
-        Object.entries(aiUsage_data.filters).forEach(([key, value]) => {
-            if (value) params.append(key, value);
-        });
-
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: params
-        });
-
-        const data = await response.json();
-        if (data.success) {
-            const ctx = document.getElementById('chart-top-programs');
-
-            // Destroy existing chart
-            if (aiUsage_data.charts.topPrograms) {
-                aiUsage_data.charts.topPrograms.destroy();
-            }
-
-            aiUsage_data.charts.topPrograms = new Chart(ctx, {
-                type: 'bar',
-                data: {
-                    labels: data.chartData.labels,
-                    datasets: [{
-                        label: 'Requests',
-                        data: data.chartData.requests,
-                        backgroundColor: '#198754'
-                    }]
-                },
-                options: {
-                    responsive: true,
-                    maintainAspectRatio: true,
-                    indexAxis: 'y',
-                    plugins: {
-                        legend: { display: false }
-                    },
-                    scales: {
-                        x: { beginAtZero: true }
-                    }
-                }
-            });
-        }
-    } catch (error) {
-        console.error('Error loading top programs chart:', error);
-    }
-}
-
-/**
- * Load usage table
+ * Usage Details: the requests themselves
  */
 async function aiUsage_loadUsageTable() {
-    try {
-        const params = new URLSearchParams({
-            action: 'getUsageData',
-            page: aiUsage_data.currentPage,
-            pageSize: aiUsage_data.pageSize
-        });
-        Object.entries(aiUsage_data.filters).forEach(([key, value]) => {
-            if (value) params.append(key, value);
-        });
-
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: params
-        });
-
-        const data = await response.json();
-        if (data.success) {
-            aiUsage_data.totalRecords = data.totalRecords;
-            aiUsage_renderTable(data.records);
-            aiUsage_renderPagination();
-
-            document.getElementById('usage-count').textContent = data.totalRecords;
-            document.getElementById('showing-count').textContent = data.records.length;
-        }
-    } catch (error) {
-        console.error('Error loading usage table:', error);
-        document.getElementById('usage-table-body').innerHTML =
-            '<tr><td colspan="13" class="text-center text-danger py-4">Error loading data</td></tr>';
-    }
-}
-
-/**
- * Render table rows
- */
-function aiUsage_renderTable(records) {
-    const tbody = document.getElementById('usage-table-body');
-
-    if (records.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="13" class="text-center py-4">No records found</td></tr>';
-        return;
-    }
-
-    let html = '';
-    records.forEach(record => {
-        const statusBadge = record.status === 'success'
-            ? '<span class="badge bg-success">Success</span>'
-            : '<span class="badge bg-danger">Failed</span>';
-
-        // Format tool call count - show badge if > 0
-        const toolCount = record.tool_call_count || 0;
-        const toolDisplay = toolCount > 0
-            ? `<span class="badge bg-info">${toolCount}</span>`
-            : '<span class="text-muted">-</span>';
-
-        // Prompt-cache tokens: read / write. These are billed separately from the
-        // Tokens column (which is input+output) and are reflected in Cost.
-        const cacheRead = record.cache_read_tokens || 0;
-        const cacheWrite = record.cache_write_tokens || 0;
-        const cacheDisplay = (cacheRead || cacheWrite)
-            ? `${aiUsage_formatNumber(cacheRead)}<span class="text-muted"> / </span>${aiUsage_formatNumber(cacheWrite)}`
-            : '<span class="text-muted">-</span>';
-
-        html += `
-            <tr onclick="aiUsage_showDetail(${record.usage_id})" style="cursor: pointer;">
-                <td class="small">${aiUsage_formatDateTime(record.request_timestamp)}</td>
-                <td class="small">${aiUsage_escapeHtml(record.user_id)}</td>
-                <td class="small">${aiUsage_escapeHtml(record.program_id)}</td>
-                <td class="small">${aiUsage_escapeHtml(record.feature_code)}</td>
-                <td class="small">${aiUsage_escapeHtml(record.provider_name)}</td>
-                <td class="small">${aiUsage_escapeHtml(record.model_display_name)}</td>
-                <td class="text-end small">${aiUsage_formatNumber(record.total_tokens)}</td>
-                <td class="text-end small">${cacheDisplay}</td>
-                <td class="text-end small">${toolDisplay}</td>
-                <td class="text-end small">$${parseFloat(record.total_cost_usd).toFixed(4)}</td>
-                <td class="text-end small">${record.response_time_ms ? aiUsage_formatResponseTime(record.response_time_ms) : 'N/A'}</td>
-                <td>${statusBadge}</td>
-                <td>
-                    <div class="btn-group" role="group">
-                        <button class="btn btn-sm btn-outline-primary" onclick="event.stopPropagation(); aiUsage_showDetail(${record.usage_id})" title="View usage details">
-                            <i class="bi bi-eye"></i>
-                        </button>
-                        <button class="btn btn-sm btn-outline-success" onclick="event.stopPropagation(); aiUsage_compareModels(${record.usage_id})" title="Compare this prompt across multiple AI models">
-                            <i class="bi bi-shuffle"></i>
-                        </button>
-                    </div>
-                </td>
-            </tr>
-        `;
-    });
-
-    tbody.innerHTML = html;
+    const page = aiUsage_data.currentPage;
+    const data = await aiUsage_post('getUsageData', { page, pageSize: aiUsage_data.pageSize });
+    if (!data || page !== aiUsage_data.currentPage) return;
+    if (page > 1 && !data.records.length) return aiUsage_goToPage(1);      // fewer requests now than when it was left
+    aiUsage_data.totalRecords = data.totalRecords;
+    document.getElementById('usage-count').textContent = aiUsage_count(data.totalRecords, 'request');
+    const text = aiUsage_escapeHtml, number = aiUsage_formatNumber;
+    const cell = (label, html, cls = '') => `<td class="${cls}${html ? '' : ' usage-none'}" data-label="${label}">${html}</td>`;
+    document.getElementById('usage-table-body').innerHTML = data.records.map(r => {
+        const id = Number(r.usage_id), hasCache = Number(r.cache_read_tokens) || Number(r.cache_write_tokens);
+        const tokens = Number(r.total_tokens) || hasCache
+            ? number(r.total_tokens) + (hasCache ? `<small>cache: ${number(r.cache_read_tokens)} read, ${number(r.cache_write_tokens)} written</small>` : '') : '';
+        const amount = parseFloat(r.total_cost_usd);
+        const cost = Number(r.is_local) ? 'Free' : (amount > 0 && amount < 0.0001 ? aiUsage_money(amount) : '$' + amount.toFixed(4)) + (Number(r.is_cli) ? '<small class="usage-keep">not billed</small>' : '');
+        return `
+            <tr onclick="aiUsage_showDetail(${id})">
+                <td class="usage-name">${text(r.feature_name)}<small>${text(r.program_name)}</small></td>
+                ${cell('Time', aiUsage_formatDateTime(r.request_timestamp), 'text-nowrap')}
+                ${cell('Model', `${text(r.model_display_name)}<small>${text(r.provider_name)}</small>`, 'usage-more')}
+                ${cell('User', text(r.user_name), 'usage-more')}
+                ${cell('Tokens', tokens, 'text-end usage-more')}
+                ${cell('Tools', Number(r.tool_call_count) ? number(r.tool_call_count) : '', 'text-end usage-more')}
+                ${cell('Cost', cost, 'text-end')}
+                ${cell('Response', r.response_time_ms ? aiUsage_formatResponseTime(r.response_time_ms) : '', 'text-end usage-more')}
+                ${cell('Status', r.status === 'success' ? '<span class="badge bg-success">Success</span>' : '<span class="badge bg-danger">Failed</span>', r.status === 'success' ? 'usage-more' : '')}
+                <td data-label="Actions"><div class="btn-group">
+                    <button type="button" class="btn btn-sm btn-outline-secondary" onclick="event.stopPropagation(); aiUsage_showDetail(${id})" title="View this request" aria-label="View this request"><i class="bi bi-eye"></i></button>
+                    <button type="button" class="btn btn-sm btn-outline-secondary" onclick="event.stopPropagation(); aiUsage_compareModels(${id})" title="Run this prompt on other models" aria-label="Run this prompt on other models"><i class="bi bi-shuffle"></i></button>
+                </div></td>
+            </tr>`;
+    }).join('');
+    aiUsage_renderPagination();
 }
 
 /**
@@ -809,7 +707,9 @@ function aiUsage_renderPagination() {
  */
 function aiUsage_goToPage(page) {
     aiUsage_data.currentPage = page;
+    aiUsage_remember();
     aiUsage_loadUsageTable();
+    document.getElementById('usage-tabs').scrollIntoView();
 }
 
 /**
@@ -830,15 +730,16 @@ async function aiUsage_showDetail(usageId) {
             // Populate modal fields
             document.getElementById('detail-usage-id').textContent = record.usage_id;
             document.getElementById('detail-timestamp').textContent = aiUsage_formatDateTime(record.request_timestamp);
-            document.getElementById('detail-user').textContent = record.user_id;
-            document.getElementById('detail-program').textContent = record.program_id;
-            document.getElementById('detail-feature').textContent = record.feature_code;
+            document.getElementById('detail-user').textContent = record.user_name;
+            document.getElementById('detail-program').textContent = record.program_name;
+            document.getElementById('detail-feature').textContent = record.feature_name;
             document.getElementById('detail-page-url').textContent = record.page_url || 'N/A';
             document.getElementById('detail-provider').textContent = record.provider_name;
             document.getElementById('detail-model').textContent = record.model_display_name;
             document.getElementById('detail-input-tokens').textContent = aiUsage_formatNumber(record.input_tokens);
             document.getElementById('detail-output-tokens').textContent = aiUsage_formatNumber(record.output_tokens);
             document.getElementById('detail-total-tokens').textContent = aiUsage_formatNumber(record.total_tokens);
+            document.getElementById('detail-cache-tokens').textContent = `${aiUsage_formatNumber(record.cache_read_tokens)} read, ${aiUsage_formatNumber(record.cache_write_tokens)} written`;
             document.getElementById('detail-response-time').textContent = record.response_time_ms ? aiUsage_formatResponseTime(record.response_time_ms) : 'N/A';
             document.getElementById('detail-input-cost').textContent = '$' + parseFloat(record.input_cost_usd).toFixed(6);
             document.getElementById('detail-output-cost').textContent = '$' + parseFloat(record.output_cost_usd).toFixed(6);
@@ -868,7 +769,7 @@ async function aiUsage_showDetail(usageId) {
                 document.getElementById('detail-tool-cost').textContent = '$0.000000';
             }
 
-            document.getElementById('detail-total-cost').textContent = '$' + parseFloat(record.total_cost_usd).toFixed(6);
+            document.getElementById('detail-total-cost').textContent = '$' + parseFloat(record.total_cost_usd).toFixed(6) + (Number(record.is_cli) ? ' (Claude CLI, not billed)' : '');
 
             const statusBadge = record.status === 'success'
                 ? '<span class="badge bg-success">Success</span>'
@@ -898,6 +799,18 @@ async function aiUsage_showDetail(usageId) {
                 document.getElementById('detail-metadata-section').style.display = 'none';
             }
 
+            // Only what this request has. The CLI gives one total, so its input and output cost are not known apart
+            const isCli = Number(record.is_cli) === 1;
+            const has = {
+                'detail-page-url': record.page_url, 'detail-run-id': record.run_id, 'detail-response-time': record.response_time_ms,
+                'detail-cache-tokens': Number(record.cache_read_tokens) || Number(record.cache_write_tokens),
+                'detail-input-cost': !isCli, 'detail-output-cost': !isCli,
+                'detail-tool-calls': Number(toolCallCount), 'detail-tool-cost': toolCallCost
+            };
+            Object.entries(has).forEach(([id, shown]) => { document.getElementById(id).closest('tr').style.display = shown ? '' : 'none'; });
+            const texts = { 'detail-prompt-to-ai': record.prompt_to_ai, 'detail-complete-response': record.complete_ai_response, 'detail-prompt': record.prompt_text, 'detail-response': record.response_text };
+            Object.entries(texts).forEach(([id, shown]) => { document.getElementById(id).closest('.mb-3').style.display = shown ? '' : 'none'; });
+
             // Show modal
             const modal = new bootstrap.Modal(document.getElementById('detailModal'));
             modal.show();
@@ -911,24 +824,10 @@ async function aiUsage_showDetail(usageId) {
 }
 
 /**
- * Export data to CSV
+ * Export every request the filters leave in to CSV
  */
-async function aiUsage_exportData() {
-    try {
-        const params = new URLSearchParams({ action: 'exportCSV' });
-        Object.entries(aiUsage_data.filters).forEach(([key, value]) => {
-            if (value) params.append(key, value);
-        });
-
-        // Build URL with parameters
-        const url = '/ai/admin/aicentral_usageCode.php?' + params.toString();
-
-        // Trigger download
-        window.location.href = url;
-    } catch (error) {
-        console.error('Error exporting data:', error);
-        showAlert('Failed to export data', 'Error', 'error');
-    }
+function aiUsage_exportData() {
+    window.location.href = AIUSAGE_URL + '?' + new URLSearchParams({ action: 'exportCSV', ...aiUsage_params() });
 }
 
 /**
@@ -944,6 +843,29 @@ function aiUsage_copyToClipboard(elementId) {
         console.error('Failed to copy:', err);
         showAlert('Failed to copy to clipboard', 'Error', 'error');
     });
+}
+
+/** Money: cents, and four decimals under a cent */
+function aiUsage_money(value) {
+    const v = Number(value) || 0;
+    if (v === 0 || v >= 0.01) return '$' + v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return v < 0.0001 ? 'under $0.0001' : '$' + v.toFixed(4);
+}
+
+/** A big number, short: 1,234 or 45.6K or 7.8M */
+function aiUsage_short(value) {
+    const v = Number(value) || 0;
+    if (v < 10000) return Math.round(v).toLocaleString('en-US');
+    return v < 1e6 ? +(v / 1e3).toFixed(1) + 'K' : +(v / 1e6).toFixed(1) + 'M';
+}
+
+/** A length of work: 43.2 hours, 12 min, 8 sec */
+function aiUsage_duration(ms) {
+    const seconds = (Number(ms) || 0) / 1000;
+    if (seconds < 59.5) return Math.round(seconds) + ' sec';
+    if (seconds < 3570) return Math.round(seconds / 60) + ' min';
+    const hours = +(seconds / 3600).toFixed(1);
+    return hours + (hours === 1 ? ' hour' : ' hours');
 }
 
 /**
@@ -975,7 +897,7 @@ function aiUsage_escapeHtml(text) {
     if (!text) return '';
     const div = document.createElement('div');
     div.textContent = text;
-    return div.innerHTML;
+    return div.innerHTML.replace(/"/g, '&quot;');
 }
 
 /**
@@ -995,519 +917,6 @@ function aiUsage_formatResponseTime(ms) {
         const seconds = Math.round((ms % 60000) / 1000);
         return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
     }
-}
-
-/**
- * Load By Feature data
- */
-async function aiUsage_loadByFeatureData() {
-    try {
-        const params = new URLSearchParams({ action: 'getByFeatureData' });
-        Object.entries(aiUsage_data.filters).forEach(([key, value]) => {
-            if (value) params.append(key, value);
-        });
-
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: params
-        });
-
-        const data = await response.json();
-        if (data.success) {
-            aiUsage_renderByFeatureTable(data.records);
-            document.getElementById('by-feature-count').textContent = data.records.length;
-        }
-    } catch (error) {
-        console.error('Error loading by feature data:', error);
-    }
-}
-
-/**
- * Render By Feature table
- */
-function aiUsage_renderByFeatureTable(records) {
-    const tbody = document.getElementById('by-feature-table-body');
-
-    if (records.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" class="text-center py-4">No records found</td></tr>';
-        return;
-    }
-
-    let html = '';
-    records.forEach(record => {
-        html += `
-            <tr>
-                <td class="small">${aiUsage_escapeHtml(record.feature_name || record.feature_code)}</td>
-                <td class="small">${aiUsage_escapeHtml(record.program_id)}</td>
-                <td class="text-end small">${aiUsage_formatNumber(record.total_requests)}</td>
-                <td class="text-end small">${aiUsage_formatNumber(Math.round(record.avg_tokens))}</td>
-                <td class="text-end small">$${parseFloat(record.avg_cost).toFixed(4)}</td>
-                <td class="text-end small">${aiUsage_formatResponseTime(record.avg_response)}</td>
-                <td class="text-end small fw-bold text-success">$${parseFloat(record.total_cost).toFixed(4)}</td>
-            </tr>
-        `;
-    });
-
-    tbody.innerHTML = html;
-}
-
-/**
- * Load By User data
- */
-async function aiUsage_loadByUserData() {
-    try {
-        const params = new URLSearchParams({ action: 'getByUserData' });
-        Object.entries(aiUsage_data.filters).forEach(([key, value]) => {
-            if (value) params.append(key, value);
-        });
-
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: params
-        });
-
-        const data = await response.json();
-        if (data.success) {
-            aiUsage_renderByUserTable(data.records);
-            document.getElementById('by-user-count').textContent = data.records.length;
-        }
-    } catch (error) {
-        console.error('Error loading by user data:', error);
-    }
-}
-
-/**
- * Render By User table
- */
-function aiUsage_renderByUserTable(records) {
-    const tbody = document.getElementById('by-user-table-body');
-
-    if (records.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" class="text-center py-4">No records found</td></tr>';
-        return;
-    }
-
-    let html = '';
-    records.forEach(record => {
-        html += `
-            <tr>
-                <td class="small">${aiUsage_escapeHtml(record.user_name)}</td>
-                <td class="text-end small">${aiUsage_formatNumber(record.total_requests)}</td>
-                <td class="text-end small">${aiUsage_formatNumber(Math.round(record.avg_tokens))}</td>
-                <td class="text-end small">$${parseFloat(record.avg_cost).toFixed(4)}</td>
-                <td class="text-end small">${aiUsage_formatResponseTime(record.avg_response)}</td>
-                <td class="text-end small fw-bold text-success">$${parseFloat(record.total_cost).toFixed(4)}</td>
-                <td class="text-end small">${aiUsage_formatNumber(record.total_tokens)}</td>
-            </tr>
-        `;
-    });
-
-    tbody.innerHTML = html;
-}
-
-/**
- * Load By Model data
- */
-async function aiUsage_loadByModelData() {
-    try {
-        const params = new URLSearchParams({ action: 'getByModelData' });
-        Object.entries(aiUsage_data.filters).forEach(([key, value]) => {
-            if (value) params.append(key, value);
-        });
-
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: params
-        });
-
-        const data = await response.json();
-        if (data.success) {
-            aiUsage_renderByModelTable(data.records);
-            document.getElementById('by-model-count').textContent = data.records.length;
-        }
-    } catch (error) {
-        console.error('Error loading by model data:', error);
-    }
-}
-
-/**
- * Render By Model table
- */
-function aiUsage_renderByModelTable(records) {
-    const tbody = document.getElementById('by-model-table-body');
-
-    if (records.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" class="text-center py-4">No records found</td></tr>';
-        return;
-    }
-
-    let html = '';
-    records.forEach(record => {
-        html += `
-            <tr>
-                <td class="small">${aiUsage_escapeHtml(record.model_display_name)}</td>
-                <td class="small">${aiUsage_escapeHtml(record.provider_name)}</td>
-                <td class="text-end small">${aiUsage_formatNumber(record.total_requests)}</td>
-                <td class="text-end small">${aiUsage_formatNumber(Math.round(record.avg_tokens))}</td>
-                <td class="text-end small">$${parseFloat(record.avg_cost).toFixed(4)}</td>
-                <td class="text-end small">${aiUsage_formatResponseTime(record.avg_response)}</td>
-                <td class="text-end small fw-bold text-success">$${parseFloat(record.total_cost).toFixed(4)}</td>
-            </tr>
-        `;
-    });
-
-    tbody.innerHTML = html;
-}
-
-/**
- * Load By Program data
- */
-async function aiUsage_loadByProgramData() {
-    try {
-        const params = new URLSearchParams({ action: 'getByProgramData' });
-        Object.entries(aiUsage_data.filters).forEach(([key, value]) => {
-            if (value) params.append(key, value);
-        });
-
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: params
-        });
-
-        const data = await response.json();
-        if (data.success) {
-            aiUsage_renderByProgramTable(data.records);
-            document.getElementById('by-program-count').textContent = data.records.length;
-        }
-    } catch (error) {
-        console.error('Error loading by program data:', error);
-    }
-}
-
-/**
- * Render By Program table
- */
-function aiUsage_renderByProgramTable(records) {
-    const tbody = document.getElementById('by-program-table-body');
-
-    if (records.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" class="text-center py-4">No records found</td></tr>';
-        return;
-    }
-
-    let html = '';
-    records.forEach(record => {
-        html += `
-            <tr>
-                <td class="small">${aiUsage_escapeHtml(record.program_id)}</td>
-                <td class="text-end small">${aiUsage_formatNumber(record.total_requests)}</td>
-                <td class="text-end small">${aiUsage_formatNumber(Math.round(record.avg_tokens))}</td>
-                <td class="text-end small">$${parseFloat(record.avg_cost).toFixed(4)}</td>
-                <td class="text-end small">${aiUsage_formatResponseTime(record.avg_response)}</td>
-                <td class="text-end small fw-bold text-success">$${parseFloat(record.total_cost).toFixed(4)}</td>
-                <td class="text-end small">${aiUsage_formatNumber(record.total_tokens)}</td>
-            </tr>
-        `;
-    });
-
-    tbody.innerHTML = html;
-}
-
-/**
- * Load Outliers data
- */
-async function aiUsage_loadOutliersData() {
-    try {
-        const params = new URLSearchParams({ action: 'getOutliersData' });
-        Object.entries(aiUsage_data.filters).forEach(([key, value]) => {
-            if (value) params.append(key, value);
-        });
-
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: params
-        });
-
-        const data = await response.json();
-        if (data.success) {
-            aiUsage_renderOutliersData(data.data);
-        }
-    } catch (error) {
-        console.error('Error loading outliers data:', error);
-    }
-}
-
-/**
- * Render Outliers data
- */
-function aiUsage_renderOutliersData(data) {
-    // High Token Users
-    let html = '';
-    if (data.highTokenUsers.length === 0) {
-        html = '<tr><td colspan="3" class="text-center py-2 small">No data available</td></tr>';
-    } else {
-        data.highTokenUsers.forEach(record => {
-            html += `
-                <tr>
-                    <td class="small">${aiUsage_escapeHtml(record.user_name)}</td>
-                    <td class="text-end small fw-bold">${aiUsage_formatNumber(Math.round(record.avg_tokens))}</td>
-                    <td class="text-end small text-muted">${aiUsage_formatNumber(record.total_requests)}</td>
-                </tr>
-            `;
-        });
-    }
-    document.getElementById('outliers-high-tokens-users').innerHTML = html;
-
-    // High Cost Users
-    html = '';
-    if (data.highCostUsers.length === 0) {
-        html = '<tr><td colspan="3" class="text-center py-2 small">No data available</td></tr>';
-    } else {
-        data.highCostUsers.forEach(record => {
-            html += `
-                <tr>
-                    <td class="small">${aiUsage_escapeHtml(record.user_name)}</td>
-                    <td class="text-end small fw-bold">$${parseFloat(record.avg_cost).toFixed(4)}</td>
-                    <td class="text-end small text-muted">${aiUsage_formatNumber(record.total_requests)}</td>
-                </tr>
-            `;
-        });
-    }
-    document.getElementById('outliers-high-cost-users').innerHTML = html;
-
-    // Slow Users
-    html = '';
-    if (data.slowUsers.length === 0) {
-        html = '<tr><td colspan="3" class="text-center py-2 small">No data available</td></tr>';
-    } else {
-        data.slowUsers.forEach(record => {
-            html += `
-                <tr>
-                    <td class="small">${aiUsage_escapeHtml(record.user_name)}</td>
-                    <td class="text-end small fw-bold">${aiUsage_formatResponseTime(record.avg_response)}</td>
-                    <td class="text-end small text-muted">${aiUsage_formatNumber(record.total_requests)}</td>
-                </tr>
-            `;
-        });
-    }
-    document.getElementById('outliers-slow-users').innerHTML = html;
-
-    // High Token Requests
-    html = '';
-    if (data.highTokenRequests.length === 0) {
-        html = '<tr><td colspan="3" class="text-center py-2 small">No data available</td></tr>';
-    } else {
-        data.highTokenRequests.forEach(record => {
-            html += `
-                <tr>
-                    <td class="small">${aiUsage_escapeHtml(record.user_id)}</td>
-                    <td class="small">${aiUsage_escapeHtml(record.feature_code)}</td>
-                    <td class="text-end small fw-bold">${aiUsage_formatNumber(record.total_tokens)}</td>
-                </tr>
-            `;
-        });
-    }
-    document.getElementById('outliers-high-token-requests').innerHTML = html;
-
-    // Expensive Requests
-    html = '';
-    if (data.expensiveRequests.length === 0) {
-        html = '<tr><td colspan="3" class="text-center py-2 small">No data available</td></tr>';
-    } else {
-        data.expensiveRequests.forEach(record => {
-            html += `
-                <tr>
-                    <td class="small">${aiUsage_escapeHtml(record.user_id)}</td>
-                    <td class="small">${aiUsage_escapeHtml(record.feature_code)}</td>
-                    <td class="text-end small fw-bold">$${parseFloat(record.total_cost_usd).toFixed(4)}</td>
-                </tr>
-            `;
-        });
-    }
-    document.getElementById('outliers-expensive-requests').innerHTML = html;
-
-    // Slow Requests
-    html = '';
-    if (data.slowRequests.length === 0) {
-        html = '<tr><td colspan="3" class="text-center py-2 small">No data available</td></tr>';
-    } else {
-        data.slowRequests.forEach(record => {
-            html += `
-                <tr>
-                    <td class="small">${aiUsage_escapeHtml(record.user_id)}</td>
-                    <td class="small">${aiUsage_escapeHtml(record.feature_code)}</td>
-                    <td class="text-end small fw-bold">${aiUsage_formatResponseTime(record.response_time_ms)}</td>
-                </tr>
-            `;
-        });
-    }
-    document.getElementById('outliers-slow-requests').innerHTML = html;
-}
-
-/**
- * Load Trends data
- */
-async function aiUsage_loadTrendsData() {
-    try {
-        const params = new URLSearchParams({ action: 'getTrendsData' });
-        Object.entries(aiUsage_data.filters).forEach(([key, value]) => {
-            if (value) params.append(key, value);
-        });
-
-        const response = await fetch('/ai/admin/aicentral_usageCode.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: params
-        });
-
-        const data = await response.json();
-        if (data.success) {
-            aiUsage_renderTrendsCharts(data.data);
-        }
-    } catch (error) {
-        console.error('Error loading trends data:', error);
-    }
-}
-
-/**
- * Render Trends charts
- */
-function aiUsage_renderTrendsCharts(data) {
-    // Average Tokens Trend
-    const ctxTokens = document.getElementById('chart-trend-tokens');
-    if (aiUsage_data.charts.trendTokens) {
-        aiUsage_data.charts.trendTokens.destroy();
-    }
-    aiUsage_data.charts.trendTokens = new Chart(ctxTokens, {
-        type: 'line',
-        data: {
-            labels: data.avgTokens.labels,
-            datasets: [{
-                label: 'Avg Tokens',
-                data: data.avgTokens.values,
-                borderColor: '#0d6efd',
-                backgroundColor: 'rgba(13, 110, 253, 0.1)',
-                tension: 0.4,
-                fill: true
-            }]
-        },
-        options: {
-            responsive: true,
-            maintainAspectRatio: true,
-            plugins: {
-                legend: { display: false }
-            },
-            scales: {
-                y: { beginAtZero: true }
-            }
-        }
-    });
-
-    // Average Cost Trend
-    const ctxCost = document.getElementById('chart-trend-cost');
-    if (aiUsage_data.charts.trendCost) {
-        aiUsage_data.charts.trendCost.destroy();
-    }
-    aiUsage_data.charts.trendCost = new Chart(ctxCost, {
-        type: 'line',
-        data: {
-            labels: data.avgCost.labels,
-            datasets: [{
-                label: 'Avg Cost (USD)',
-                data: data.avgCost.values,
-                borderColor: '#198754',
-                backgroundColor: 'rgba(25, 135, 84, 0.1)',
-                tension: 0.4,
-                fill: true
-            }]
-        },
-        options: {
-            responsive: true,
-            maintainAspectRatio: true,
-            plugins: {
-                legend: { display: false }
-            },
-            scales: {
-                y: {
-                    beginAtZero: true,
-                    ticks: {
-                        callback: function(value) {
-                            return '$' + value.toFixed(4);
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    // Average Response Time Trend
-    const ctxResponse = document.getElementById('chart-trend-response');
-    if (aiUsage_data.charts.trendResponse) {
-        aiUsage_data.charts.trendResponse.destroy();
-    }
-    aiUsage_data.charts.trendResponse = new Chart(ctxResponse, {
-        type: 'line',
-        data: {
-            labels: data.avgResponse.labels,
-            datasets: [{
-                label: 'Avg Response (ms)',
-                data: data.avgResponse.values,
-                borderColor: '#ffc107',
-                backgroundColor: 'rgba(255, 193, 7, 0.1)',
-                tension: 0.4,
-                fill: true
-            }]
-        },
-        options: {
-            responsive: true,
-            maintainAspectRatio: true,
-            plugins: {
-                legend: { display: false }
-            },
-            scales: {
-                y: {
-                    beginAtZero: true,
-                    ticks: {
-                        callback: function(value) {
-                            return value + 'ms';
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    // Request Volume Trend
-    const ctxVolume = document.getElementById('chart-trend-volume');
-    if (aiUsage_data.charts.trendVolume) {
-        aiUsage_data.charts.trendVolume.destroy();
-    }
-    aiUsage_data.charts.trendVolume = new Chart(ctxVolume, {
-        type: 'bar',
-        data: {
-            labels: data.requestVolume.labels,
-            datasets: [{
-                label: 'Requests',
-                data: data.requestVolume.values,
-                backgroundColor: '#6f42c1'
-            }]
-        },
-        options: {
-            responsive: true,
-            maintainAspectRatio: true,
-            plugins: {
-                legend: { display: false }
-            },
-            scales: {
-                y: { beginAtZero: true }
-            }
-        }
-    });
 }
 
 /**

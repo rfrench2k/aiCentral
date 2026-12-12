@@ -220,38 +220,21 @@ function aiCentral_calculateRequestCost($modelCode, $inputTokens, $outputTokens,
 }
 
 /**
- * SQL that splits ai_usage_log cost into real API spend and Claude CLI cost.
- * CLI calls run on the claude.ai subscription, so their logged cost is not
- * money spent; reports show it separately and keep it out of the totals.
+ * SQL that splits ai_usage_log into three: real API spend (cloud services), the Claude CLI and Local (models on this
+ * server, ai_providers.is_local, free). CLI calls run on the claude.ai subscription, so their logged cost is not money
+ * spent; reports show it separately and keep it out of the totals. Local calls cost nothing.
  * @param string $alias Table alias of ai_usage_log in the query ('' for none)
- * @return string "SUM(...) as api_cost, SUM(...) as cli_cost, SUM(...) as api_requests, SUM(...) as cli_requests"
+ * @return string "SUM(...) as api_cost, cli_cost, api_requests, cli_requests, local_requests"
  */
 function aiCentral_costSplitSql($alias = '') {
     $a = $alias !== '' ? $alias . '.' : '';
     $isCli = "{$a}provider_id IN (SELECT provider_id FROM ai_providers WHERE provider_code = 'claude_cli')";
-    return "SUM(CASE WHEN $isCli THEN 0 ELSE {$a}total_cost_usd END) as api_cost,
+    $isLocal = "{$a}provider_id IN (SELECT provider_id FROM ai_providers WHERE is_local = 1)";
+    return "SUM(CASE WHEN $isCli OR $isLocal THEN 0 ELSE {$a}total_cost_usd END) as api_cost,
             SUM(CASE WHEN $isCli THEN {$a}total_cost_usd ELSE 0 END) as cli_cost,
-            SUM(CASE WHEN $isCli THEN 0 ELSE 1 END) as api_requests,
-            SUM(CASE WHEN $isCli THEN 1 ELSE 0 END) as cli_requests";
-}
-
-/**
- * "Paid only" (the switch on the dashboard and Usage Analysis, sent as paid_only=1): leave out requests that cost
- * nothing (local models such as Ollama). Requests: SQL " AND <alias>.total_cost_usd > 0", or '' when the switch is off.
- * @param string $alias Table alias of ai_usage_log in the query ('' for none)
- */
-function aiCentral_paidOnlySql($alias = '') {
-    $a = $alias !== '' ? $alias . '.' : '';
-    return (($_REQUEST['paid_only'] ?? '') === '1') ? " AND {$a}total_cost_usd > 0" : '';
-}
-
-/**
- * "Paid only" for a list of providers (alias of ai_providers): leave out providers whose models are all free.
- */
-function aiCentral_paidProvidersSql($alias = 'p') {
-    return (($_REQUEST['paid_only'] ?? '') === '1')
-        ? " AND EXISTS (SELECT 1 FROM ai_models pm WHERE pm.provider_id = {$alias}.provider_id AND (pm.input_cost_per_million > 0 OR pm.output_cost_per_million > 0))"
-        : '';
+            SUM(CASE WHEN $isCli OR $isLocal THEN 0 ELSE 1 END) as api_requests,
+            SUM(CASE WHEN $isCli THEN 1 ELSE 0 END) as cli_requests,
+            SUM(CASE WHEN $isLocal THEN 1 ELSE 0 END) as local_requests";
 }
 
 /**
