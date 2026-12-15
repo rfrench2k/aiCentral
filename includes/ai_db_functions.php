@@ -600,4 +600,16 @@ function ai_clientKeyOwner($authorization) {
     return $row;
 }
 
+/**
+ * A person's AI calls by year, for Meet's My data: ['ai_calls' => [year => n]], from the usage log (ai_usage_log.user_id =
+ * their login), every call logged for them in every program, failed ones included. Read only.
+ */
+function aiLifeStreams($userId) {
+    $conn = ai_getDBConnection();
+    $result = aiCentral_executeQuery($conn, "SELECT YEAR(request_timestamp) y, COUNT(*) n FROM ai_usage_log WHERE user_id = ? AND request_timestamp IS NOT NULL GROUP BY y ORDER BY y", [$userId], 's');
+    $years = [];
+    while ($result && ($r = $result->fetch_assoc())) $years[(int)$r['y']] = (int)$r['n'];
+    return ['ai_calls' => $years];
+}
+
 ?>
