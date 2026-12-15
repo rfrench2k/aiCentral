@@ -612,4 +612,16 @@ function aiLifeStreams($userId) {
     return ['ai_calls' => $years];
 }
 
+/**
+ * A person's AI calls by day, for Meet's My data (shape B, rows ['ai_calls', 'YYYY-MM-DD', calls, ''], label '' = the day's total):
+ * the same log rows aiLifeStreams counts (ai_usage_log.user_id = their login, every program, failed calls included). Read only.
+ */
+function aiDayFigures($userId) {
+    $conn = ai_getDBConnection();
+    $result = aiCentral_executeQuery($conn, "SELECT DATE(request_timestamp) d, COUNT(*) n FROM ai_usage_log WHERE user_id = ? AND request_timestamp IS NOT NULL GROUP BY d ORDER BY d", [$userId], 's');
+    $rows = [];
+    while ($result && ($r = $result->fetch_assoc())) $rows[] = ['ai_calls', $r['d'], (int)$r['n'], ''];
+    return $rows;
+}
+
 ?>
