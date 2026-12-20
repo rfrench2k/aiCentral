@@ -7,11 +7,25 @@ the server. Made for the house cameras' spotter (Our House monitors: skip a clip
   python object_detect.py <video or picture> <out json> --model <model code, e.g. yolo11m> --models-dir <folder>
                           --options <json file> [--progress <file>]
 
-options: {"frames": 12, "min_score": 0.4, "classes": ["person", "dog", "cat"], "grid": [4, 3]}
+options: {"frames": 12, "min_score": 0.4, "classes": ["person", "dog", "cat"], "grid": [4, 3],
+          "closeups": {"class": "person", "dir": "<folder>", "max": 100, "least": 340, "size": 320, "grid": [5, 5]},
+          "places": [{"name": "the fridge", "box": [x, y, w, h], "ref": "<picture>", "least": 5}]}
          frames = how many frames of a video, spread evenly; grid = a picture that is a sheet of frames (columns, rows):
-         each tile is looked at on its own.
+         each tile is looked at on its own; closeups = also cut a square around each one of that class found (at least
+         "least" pixels of the frame wide), "size" pixels each, numbered from 1 in time order, as sheets of "grid"
+         (columns, rows) in "dir"; more than "max" are thinned out evenly. places = parts of the frame (box: x, y, w, h
+         as parts of "ref", the camera picture it was drawn on) where it matters how long someone stays. The camera's
+         view can move (a pan-tilt camera, or bumped), so each clip is first matched to ref (SIFT features, a RANSAC
+         homography) and the box carried over; too few matches = not measured (aligned false). A person is there when
+         the middle of the bottom of their box (their feet, or where the counter hides them) is inside it; each frame
+         counts for its whole second. A stay of "least" seconds or more is kept, and with closeups each second of it
+         adds a close-up of the place itself (its name on it), kept before the people's close-ups are thinned out (at
+         most PLACE_MOST a place).
 out:     {"counts": {"person": <most seen in one frame>, "dog": ..., "cat": ...},
-          "frames": [{"time": <sec>, "found": [[class, score, x, y, w, h], ...]}, ...]}   x, y, w, h as parts of the frame (0-1)
+          "frames": [{"time": <sec>, "found": [[class, score, x, y, w, h], ...]}, ...],
+          "closeups": {"files": [...], "times": [<sec of close-up 1>, ...]},
+          "places": [{"name": ..., "aligned": bool, "box": [x, y, w, h] in this clip, "longest": [start, end] or null,
+                      "stays": [[<start sec>, <end sec>], ...]}, ...]}   x, y, w, h as parts of the frame (0-1)
 Prints one JSON line: {"seconds": <video length>, "count": <frames looked at>}.
 """
 import argparse
@@ -19,6 +33,7 @@ import json
 import os
 
 import cv2
+import numpy as np
 from ultralytics import YOLO
 
 p = argparse.ArgumentParser()
@@ -32,6 +47,10 @@ a = p.parse_args()
 opt = json.load(open(a.options, encoding="utf-8"))
 want = list(opt.get("classes") or ["person", "dog", "cat"])
 min_score = float(opt.get("min_score", 0.4))
+
+PLACE_GAP = 2.5     # seconds a person may be missed inside a stay (turned away, hidden by the door) before it ends
+PLACE_MOST = 30     # close-ups of one place kept, spread evenly over its stays
+PLACE_MATCH = 15    # the fewest matching points between a clip and a place's picture to trust where the place is now
 
 model = YOLO(os.path.join(a.models_dir, a.model, a.model + ".pt"))
 ids = [i for i, n in model.names.items() if n in want]
@@ -63,6 +82,117 @@ def frames_of(path):
     return out, round(total / fps, 1) if total else 0.0
 
 
+def closeup(img, x1, y1, x2, y2):
+    """A square around a box, kept inside the frame."""
+    h, w = img.shape[:2]
+    side = int(min(max(close.get("least", 340), 1.15 * max(x2 - x1, y2 - y1)), h, w))
+    x = int(min(max((x1 + x2 - side) / 2, 0), w - side))
+    y = int(min(max((y1 + y2 - side) / 2, 0), h - side))
+    size = int(close.get("size", 320))
+    return cv2.resize(img[y:y + side, x:x + side], (size, size), interpolation=cv2.INTER_AREA if side > size else cv2.INTER_CUBIC)
+
+
+def align_places(path):
+    """Carries each place's box over to this clip's view (see places above): sets pl["now"] = [x, y, w, h] or None."""
+    if not places:
+        return
+    cap = cv2.VideoCapture(path)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    shots = []
+    for f in (0.1, 0.5, 0.9):                       # three moments: someone in front of the camera spoils one at most
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(f * total))
+        ok, img = cap.read()
+        if ok:
+            shots.append(img)
+    cap.release()
+    sift = cv2.SIFT_create(3000)
+    prep = lambda img: cv2.createCLAHE(2.0, (8, 8)).apply(cv2.cvtColor(cv2.resize(img, (960, 540)), cv2.COLOR_BGR2GRAY))
+    clip_feats = [sift.detectAndCompute(prep(img), None) for img in shots]
+    for pl in places:
+        pl["now"] = None
+        ref = cv2.imread(pl.get("ref") or "")
+        if ref is None:
+            continue
+        k1, d1 = sift.detectAndCompute(prep(ref), None)
+        best = None
+        for k2, d2 in clip_feats:
+            if d1 is None or d2 is None or len(d2) < 2:
+                continue
+            good = [m[0] for m in cv2.BFMatcher().knnMatch(d1, d2, k=2) if len(m) == 2 and m[0].distance < 0.75 * m[1].distance]
+            if len(good) < PLACE_MATCH:
+                continue
+            H, mask = cv2.findHomography(np.float32([k1[m.queryIdx].pt for m in good]), np.float32([k2[m.trainIdx].pt for m in good]), cv2.RANSAC, 5.0)
+            if H is not None and int(mask.sum()) >= PLACE_MATCH and (best is None or int(mask.sum()) > best[0]):
+                best = (int(mask.sum()), H)
+        if best:
+            x, y, w, h = pl["box"]
+            q = cv2.perspectiveTransform((np.float32([[x, y], [x + w, y], [x + w, y + h], [x, y + h]]) * [960, 540]).reshape(-1, 1, 2), best[1]).reshape(-1, 2) / [960, 540]
+            x1, y1 = max(0.0, float(q[:, 0].min())), max(0.0, float(q[:, 1].min()))
+            x2, y2 = min(1.0, float(q[:, 0].max())), min(1.0, float(q[:, 1].max()))
+            if x2 - x1 > 0.01 and y2 - y1 > 0.01:
+                pl["now"] = [round(x1, 4), round(y1, 4), round(x2 - x1, 4), round(y2 - y1, 4)]
+
+
+def place_view(img, box, name):
+    """A place's part of the frame with a margin, whole (not cropped to a square: black bars), its name written on it."""
+    h, w = img.shape[:2]
+    x, y, bw, bh = box
+    m = 0.2
+    x1, y1 = int(max(0, (x - bw * m) * w)), int(max(0, (y - bh * m) * h))
+    x2, y2 = int(min(w, (x + bw * (1 + m)) * w)), int(min(h, (y + bh * (1 + m)) * h))
+    part = img[y1:y2, x1:x2]
+    size = int(close.get("size", 320))
+    scale = size / max(part.shape[:2])
+    part = cv2.resize(part, (max(1, int(part.shape[1] * scale)), max(1, int(part.shape[0] * scale))), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+    out = np.zeros((size, size, 3), np.uint8)
+    out[:part.shape[0], (size - part.shape[1]) // 2:(size - part.shape[1]) // 2 + part.shape[1]] = part
+    for color, thick in (((0, 0, 0), 5), ((255, 255, 255), 2)):
+        cv2.putText(out, name, (6, size - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, thick, cv2.LINE_AA)
+    return out
+
+
+def runs_of(times, step):
+    """Runs of seconds someone was in a place (a miss of up to PLACE_GAP inside one), each frame counting for its own
+    step (one second): [[start, end]]."""
+    runs = []
+    for t in times:
+        if runs and t - runs[-1][1] <= PLACE_GAP + step:
+            runs[-1][1] = round(t + step, 2)
+        else:
+            runs.append([t, round(t + step, 2)])
+    return runs
+
+
+def closeup_sheets(tiles, kept=()):
+    """Writes the close-ups [(time, image)] as numbered sheets, in time order; kept = the places' close-ups, which are
+    never thinned (the people's are, to what is left of "max"). Returns {"files", "times"}."""
+    most = max(0, int(close.get("max", 100)) - len(kept))
+    if len(tiles) > most:
+        tiles = [tiles[int(k * len(tiles) / most)] for k in range(most)]
+    tiles = sorted(list(tiles) + list(kept), key=lambda v: v[0])
+    cols, rows = (int(v) for v in close.get("grid") or [5, 5])
+    size = int(close.get("size", 320))
+    files = []
+    for s in range(0, len(tiles), cols * rows):
+        part = tiles[s:s + cols * rows]
+        sheet = np.zeros(((len(part) + cols - 1) // cols * size, cols * size, 3), np.uint8)
+        for k, (_, img) in enumerate(part):
+            r, c = divmod(k, cols)
+            sheet[r * size:(r + 1) * size, c * size:(c + 1) * size] = img
+            for color, thick in (((0, 0, 0), 5), ((255, 255, 255), 2)):
+                cv2.putText(sheet, str(s + k + 1), (c * size + 6, r * size + 26), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, thick, cv2.LINE_AA)
+        files.append(os.path.join(close["dir"], f"closeups-{len(files) + 1}.jpg"))
+        if not cv2.imwrite(files[-1], sheet, [cv2.IMWRITE_JPEG_QUALITY, 90]):
+            raise RuntimeError("could not write " + files[-1])
+    return {"files": files, "times": [t for t, _ in tiles]}
+
+
+close = opt.get("closeups")
+places = opt.get("places") or []
+tiles = []
+at_place = [[] for _ in places]       # per place: [(time, its view or None)] for each frame someone was there
+if places and not os.path.splitext(a.media)[1].lower() in (".jpg", ".jpeg", ".png", ".webp", ".bmp"):
+    align_places(a.media)
 pictures, length = frames_of(a.media)
 counts = {n: 0 for n in want}
 frames = []
@@ -75,11 +205,37 @@ for i, (t, img) in enumerate(pictures):
         x1, y1, x2, y2 = (float(v) for v in b.xyxy[0])
         found.append([name, round(float(b.conf), 3), round(x1 / w, 4), round(y1 / h, 4), round((x2 - x1) / w, 4), round((y2 - y1) / h, 4)])
         here[name] += 1
+        if close and name == close.get("class", "person"):
+            tiles.append((t, closeup(img, x1, y1, x2, y2)))
+        if name == "person":
+            fx, fy = (x1 + x2) / 2 / w, y2 / h
+            for k, pl in enumerate(places):
+                if not pl.get("now"):
+                    continue
+                px, py, pw, ph = pl["now"]
+                if px <= fx <= px + pw and py <= fy <= py + ph and not (at_place[k] and at_place[k][-1][0] == t):
+                    at_place[k].append((t, place_view(img, pl["now"], pl["name"]) if close else None))
     for n in want:
         counts[n] = max(counts[n], here[n])
     frames.append({"time": t, "found": found})
     if a.progress:
         open(a.progress, "w").write(str(int(100 * (i + 1) / len(pictures))))
 
-json.dump({"counts": counts, "frames": frames}, open(a.out, "w", encoding="utf-8"))
+place_out, kept = [], []
+step = length / len(pictures) if length and pictures else 1.0
+for k, pl in enumerate(places):
+    runs = runs_of([t for t, _ in at_place[k]], step)
+    stays = [r for r in runs if round(r[1] - r[0]) >= float(pl.get("least", 5))]   # in whole seconds, as the AI is told them
+    longest = max(runs, key=lambda r: r[1] - r[0]) if runs else None
+    place_out.append({"name": pl["name"], "aligned": bool(pl.get("now")), "box": pl.get("now"), "longest": longest, "stays": stays})
+    views = [(t, v) for t, v in at_place[k] if v is not None and any(s0 <= t <= s1 for s0, s1 in stays)]
+    if len(views) > PLACE_MOST:
+        views = [views[int(j * len(views) / PLACE_MOST)] for j in range(PLACE_MOST)]
+    kept += views
+out = {"counts": counts, "frames": frames}
+if close:
+    out["closeups"] = closeup_sheets(tiles, kept)
+if places:
+    out["places"] = place_out
+json.dump(out, open(a.out, "w", encoding="utf-8"))
 print(json.dumps({"seconds": length, "count": len(frames)}))
