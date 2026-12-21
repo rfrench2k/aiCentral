@@ -93,37 +93,73 @@ function ai_talkHold(string $talk, bool $renewOnly = false): void {
  * ai_talkHold), and the voice service and dictation are loaded together. All of a talk's waiting is here, before it
  * starts (and again only when they have gone, after a long quiet). Both are used once when either was loaded, as the first use after that is slow.
  * One after the other loads quicker than both at once (measured 2026-12-21: hearing 28 s, the voice 16 s).
- * $sample, $sampleText: the talk's voice (as ai_talkSay). $onWait() is called about every second of waiting; it may throw to
+ * $sample, $sampleText: the talk's voice (as ai_talkSay). $onWait(?int $left, bool $busy) is called about every second of waiting
+ * ($left: about how many seconds of loading are still to come (0: the last step is taking longer than last time), from the last time each step ran (AI_TALK_LOAD_TIMES); null
+ * until each has run once. $busy: still waiting for another job on the card, which takes an unknown time, before that); it may throw to
  * give up. False when the card is still busy after AI_TALK_CARD_WAIT (ask again: the talk keeps its hold, so no new
  * background job gets in). Throws when a service does not load.
  */
 function ai_talkReady(string $talk, string $userId, string $programId, string $sayFeature, string $sample, string $sampleText, callable $onWait): bool {
-    $wait = function (float $end, callable $ready) use ($onWait): bool {
+    $took = is_file(AI_TALK_LOAD_TIMES) ? (@parse_ini_file(AI_TALK_LOAD_TIMES) ?: []) : [];     // each step's seconds, the last time it ran
+    $toLoad = function (): array {
+        $down = array_merge(ai_portListening(AI_LOCAL_SERVICE_PORTS['local_dictation']) ? [] : ['hear'], ai_portListening(AI_LOCAL_SERVICE_PORTS['local_tts']) ? [] : ['voice']);
+        return $down ? [...$down, 'warm'] : [];
+    };
+    $steps = $toLoad();         // again once the card is free: it can change meanwhile
+    $step = null;
+    $stepStart = 0.0;
+    $left = function (bool $busy) use (&$step, &$stepStart, &$steps, $took): ?int {        // seconds of loading still to come (0: the last step is taking longer than last time); null: not known
+        if (!$steps) return null;
+        $at = $step === null ? 0 : array_search($step, $steps, true);
+        if ($at === false) return null;
+        $sum = 0.0;
+        foreach (array_slice($steps, $at) as $s) {
+            if (!isset($took[$s])) return null;
+            $sum += (float) $took[$s];
+        }
+        if (!$busy && $step !== null) $sum -= min(microtime(true) - $stepStart, (float) $took[$step]);     // a step running long counts as done, not the ones after it
+        return (int) ceil($sum);
+    };
+    $begin = function (?string $s) use (&$step, &$stepStart, &$took) {        // step $s starts (null: the last one has ended); the one before is measured
+        if ($step !== null) $took[$step] = round(microtime(true) - $stepStart, 1);
+        [$step, $stepStart] = [$s, microtime(true)];
+    };
+    $wait = function (float $end, callable $ready, bool $busy) use ($onWait, $left): bool {
         for (; !$ready(); sleep(1)) {
-            $onWait();
+            $onWait($left($busy), $busy);
             if (microtime(true) > $end) return false;
         }
         return true;
     };
     ai_talkHold($talk);
     $cardEnd = microtime(true) + AI_TALK_CARD_WAIT;       // for the card and what else is loading on it together
-    if (!$wait($cardEnd, fn() => !ai_gpuJobRunning(true))) return false;
+    if (!$wait($cardEnd, fn() => !ai_gpuJobRunning(true), true)) return false;
     foreach (['local_sfx', 'local_feel'] as $other) {
-        if (!$wait($cardEnd, fn() => ai_localService($other) !== 'starting')) return false;
+        if (!$wait($cardEnd, fn() => ai_localService($other) !== 'starting', true)) return false;
         if (ai_portListening(AI_LOCAL_SERVICE_PORTS[$other])) ai_localServiceStop([$other]);
     }
     ai_ollamaUnload();
+    $steps = $toLoad();
     if (!ai_talkLoaded()) {
-        if (!ai_dictationLoad(AI_TALK_LOAD_WAIT, $onWait)) throw new RuntimeException('Hearing did not load in time. Try again.');
+        if (!ai_portListening(AI_LOCAL_SERVICE_PORTS['local_dictation'])) $begin('hear');
+        if (!ai_dictationLoad(AI_TALK_LOAD_WAIT, fn() => $onWait($left(false), false))) throw new RuntimeException('Hearing did not load in time. Try again.');
         $voice = AI_LOCAL_SERVICE_PORTS['local_tts'];
         if (!ai_portListening($voice)) {
+            $begin('voice');
             ai_localService('local_tts', true, true);
-            if (!$wait(microtime(true) + AI_TALK_LOAD_WAIT, fn() => ai_portListening($voice))) throw new RuntimeException('The voice did not load in time. Try again.');
+            if (!$wait(microtime(true) + AI_TALK_LOAD_WAIT, fn() => ai_portListening($voice), false)) throw new RuntimeException('The voice did not load in time. Try again.');
         }
+        $begin('warm');
+        $onWait($left(false), false);
         $out = AI_TALK_DIR . "\\talk-$talk-ready.mp3";
         ai_talkSay($userId, $programId, $sayFeature, $sample, $sampleText, 'Let me check.', $out);
         @unlink($out);
+        $onWait($left(false), false);
         if (ai_dictationLocal($sample, 'en', '', 10) === null) throw new RuntimeException('Hearing is not working. Try again.');       // last: the voice's loading slows its next use
+        $begin(null);
+        $lines = '';
+        foreach ($took as $k => $v) $lines .= "$k = $v\n";
+        @file_put_contents(AI_TALK_LOAD_TIMES, $lines, LOCK_EX);
     }
     ai_talkHold($talk, true);       // the quiet counts from when it is ready
     return true;
