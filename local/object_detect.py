@@ -8,7 +8,7 @@ the server. Made for the house cameras' spotter (Our House monitors: skip a clip
                           --options <json file> [--progress <file>]
 
 options: {"frames": 12, "min_score": 0.4, "classes": ["person", "dog", "cat"], "grid": [4, 3],
-          "closeups": {"class": "person", "dir": "<folder>", "max": 100, "least": 340, "size": 320, "grid": [5, 5]},
+          "closeups": {"class": "person", "dir": "<folder>", "max": 100, "least": 340, "size": 320, "grid": [5, 5], "after": 10},
           "places": [{"name": "the fridge", "box": [x, y, w, h], "ref": "<picture>", "least": 5}]}
          frames = how many frames of a video, spread evenly; grid = a picture that is a sheet of frames (columns, rows):
          each tile is looked at on its own; closeups = also cut a square around each one of that class found (at least
@@ -19,9 +19,12 @@ options: {"frames": 12, "min_score": 0.4, "classes": ["person", "dog", "cat"], "
          homography) and the box carried over; too few matches = not measured (aligned false). A person is there when
          the middle of the bottom of their box (their feet, or where the counter hides them) is inside it; each frame
          counts for its whole second. A stay of "least" seconds or more is kept, and with closeups each second of it
-         adds a close-up of the place itself (its name on it), kept before the people's close-ups are thinned out (at
-         most PLACE_MOST a place); and the people seen in the AFTER_SECONDS after each stay ends get close-ups marked
-         "after <name>" (at most AFTER_MOST a stay), also kept: what someone carries away from the place.
+         adds a close-up of the place itself joined with whoever stands there (its name on it), kept before the
+         people's close-ups are thinned out (at most PLACE_MOST a place); and for closeups "after" seconds after each
+         stay ends, the one who left is followed (from where they last stood, the nearest each second to where they
+         were the second before) and shown in close-ups marked "after <name>" (at most AFTER_MOST a place, spread over
+         its stays), also kept: what someone carries away from the place.
+         A video whose frames cannot all be read fails (exit 1): a clip read only in part would count too few.
 out:     {"counts": {"person": <most seen in one frame>, "dog": ..., "cat": ...},
           "frames": [{"time": <sec>, "found": [[class, score, x, y, w, h], ...]}, ...],
           "closeups": {"files": [...], "times": [<sec of close-up 1>, ...]},
@@ -32,6 +35,7 @@ Prints one JSON line: {"seconds": <video length>, "count": <frames looked at>}.
 import argparse
 import json
 import os
+import sys
 
 import cv2
 import numpy as np
@@ -52,9 +56,7 @@ min_score = float(opt.get("min_score", 0.4))
 PLACE_GAP = 2.5     # seconds a person may be missed inside a stay (turned away, hidden by the door) before it ends
 PLACE_MOST = 30     # close-ups of one place kept, spread evenly over its stays
 PLACE_MATCH = 15    # the fewest matching points between a clip and a place's picture to trust where the place is now
-PLACE_TALL = 3      # a place's close-up shows this many times its height above it: the person standing on it
-AFTER_SECONDS = 10  # after a stay ends, how long the people are shown close up (what they carry away)
-AFTER_MOST = 8      # close-ups of the people after one stay, spread evenly
+AFTER_MOST = 8      # close-ups of the one who left a place, over all its stays, spread evenly
 
 model = YOLO(os.path.join(a.models_dir, a.model, a.model + ".pt"))
 ids = [i for i, n in model.names.items() if n in want]
@@ -76,13 +78,24 @@ def frames_of(path):
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     n = max(1, int(opt.get("frames", 12)))
     out = []
+    prev = -1                         # the frame taken last: a retry never goes back to it or before
     for k in range(n):
         idx = int((k + 0.5) * total / n) if total else k
-        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-        ok, frame = cap.read()
-        if ok:
-            out.append((round(idx / fps, 2), frame))
+        # the frame count is the file's own estimate, a little high in some files: a frame past the real end is taken
+        # from up to a second before it (after the one taken last); a frame that cannot be read there either is a damaged clip
+        for back in (0, int(fps / 2), int(fps)):
+            at = idx - back
+            if at <= prev:
+                break
+            cap.set(cv2.CAP_PROP_POS_FRAMES, at)
+            ok, frame = cap.read()
+            if ok:
+                out.append((round(at / fps, 2), frame))
+                prev = at
+                break
     cap.release()
+    if len(out) < n:
+        sys.exit(f"only {len(out)} of the {n} frames asked for could be read")
     return out, round(total / fps, 1) if total else 0.0
 
 
@@ -137,14 +150,17 @@ def align_places(path):
                 pl["now"] = [round(x1, 4), round(y1, 4), round(x2 - x1, 4), round(y2 - y1, 4)]
 
 
-def place_view(img, box, name):
-    """A place's part of the frame with a margin, and above it whoever stands there (the box is where their feet are:
-    PLACE_TALL times its height above it), whole (not cropped to a square: black bars), its name written on it."""
+def place_view(img, box, name, people):
+    """A place's part of the frame with a margin, joined with the boxes of the people standing there (people: [(x1, y1,
+    x2, y2)] in pixels; the place box is where their feet are), whole (not cropped to a square: black bars), its name
+    written on it."""
     h, w = img.shape[:2]
     x, y, bw, bh = box
     m = 0.2
-    x1, y1 = int(max(0, (x - bw * m) * w)), int(max(0, (y - bh * PLACE_TALL) * h))
+    x1, y1 = int(max(0, (x - bw * m) * w)), int(max(0, (y - bh * m) * h))
     x2, y2 = int(min(w, (x + bw * (1 + m)) * w)), int(min(h, (y + bh * (1 + m)) * h))
+    for px1, py1, px2, py2 in people:
+        x1, y1, x2, y2 = min(x1, int(max(0, px1))), min(y1, int(max(0, py1))), max(x2, int(min(w, px2))), max(y2, int(min(h, py2)))
     part = img[y1:y2, x1:x2]
     size = int(close.get("size", 320))
     scale = size / max(part.shape[:2])
@@ -202,8 +218,9 @@ def closeup_sheets(tiles, kept=()):
 
 close = opt.get("closeups")
 places = opt.get("places") or []
+after_secs = float(close.get("after") or 0) if close else 0.0   # for how long after a stay the one who left is shown
 tiles = []
-at_place = [[] for _ in places]       # per place: [(time, its view or None)] for each frame someone was there
+at_place = [[] for _ in places]       # per place: [(time, its view or None, [feet (x, y) of each one there])] for each frame someone was there
 people = []                           # the people's close-ups [(time, image, feet x, feet y)], for what they carry away from a place
 if places and not os.path.splitext(a.media)[1].lower() in (".jpg", ".jpeg", ".png", ".webp", ".bmp"):
     align_places(a.media)
@@ -213,7 +230,7 @@ frames = []
 for i, (t, img) in enumerate(pictures):
     h, w = img.shape[:2]
     r = model.predict(img, conf=min_score, classes=ids, verbose=False)[0]
-    found, here = [], {n: 0 for n in want}
+    found, here, persons = [], {n: 0 for n in want}, []
     for b in r.boxes:
         name = model.names[int(b.cls)]
         x1, y1, x2, y2 = (float(v) for v in b.xyxy[0])
@@ -224,13 +241,14 @@ for i, (t, img) in enumerate(pictures):
             if places and name == "person":
                 people.append((t, tiles[-1][1], (x1 + x2) / 2 / w, y2 / h))
         if name == "person":
-            fx, fy = (x1 + x2) / 2 / w, y2 / h
-            for k, pl in enumerate(places):
-                if not pl.get("now"):
-                    continue
-                px, py, pw, ph = pl["now"]
-                if px <= fx <= px + pw and py <= fy <= py + ph and not (at_place[k] and at_place[k][-1][0] == t):
-                    at_place[k].append((t, place_view(img, pl["now"], pl["name"]) if close else None))
+            persons.append((x1, y1, x2, y2))
+    for k, pl in enumerate(places):
+        if not pl.get("now"):
+            continue
+        px, py, pw, ph = pl["now"]
+        there = [p for p in persons if px <= (p[0] + p[2]) / 2 / w <= px + pw and py <= p[3] / h <= py + ph]
+        if there:
+            at_place[k].append((t, place_view(img, pl["now"], pl["name"], there) if close else None, [((p[0] + p[2]) / 2 / w, p[3] / h) for p in there]))
     for n in want:
         counts[n] = max(counts[n], here[n])
     frames.append({"time": t, "found": found})
@@ -239,30 +257,37 @@ for i, (t, img) in enumerate(pictures):
 
 place_out, kept = [], []
 step = length / len(pictures) if length and pictures else 1.0
+seen_at = {}                          # time => the people's close-ups then [(image, feet x, feet y)]
+for t, v, fx, fy in people:
+    seen_at.setdefault(t, []).append((v, fx, fy))
 for k, pl in enumerate(places):
-    runs = runs_of([t for t, _ in at_place[k]], step)
+    runs = runs_of([t for t, _, _ in at_place[k]], step)
     stays = [r for r in runs if round(r[1] - r[0]) >= float(pl.get("least", 5))]   # in whole seconds, as the AI is told them
     longest = max(runs, key=lambda r: r[1] - r[0]) if runs else None
     place_out.append({"name": pl["name"], "aligned": bool(pl.get("now")), "box": pl.get("now"), "longest": longest, "stays": stays})
-    views = [(t, v) for t, v in at_place[k] if v is not None and any(s0 <= t <= s1 for s0, s1 in stays)]
+    views = [(t, v) for t, v, _ in at_place[k] if v is not None and any(s0 <= t <= s1 for s0, s1 in stays)]
     if len(views) > PLACE_MOST:
         views = [views[int(j * len(views) / PLACE_MOST)] for j in range(PLACE_MOST)]
     kept += views
+    after = []
     for s0, s1 in stays:
-        # at each moment, the one nearest the place (who just left it, not the others in the room)
-        near = {}
-        if pl.get("now"):
-            cx, cy = pl["now"][0] + pl["now"][2] / 2, pl["now"][1] + pl["now"][3] / 2
-            for t, v, fx, fy in people:
-                d = (fx - cx) ** 2 + (fy - cy) ** 2
-                if s1 - step < t <= s1 + AFTER_SECONDS and (t not in near or d < near[t][0]):
-                    near[t] = (d, v)
-        after = [(t, near[t][1]) for t in sorted(near)]
-        if len(after) > AFTER_MOST:
-            after = [after[int(j * len(after) / AFTER_MOST)] for j in range(AFTER_MOST)]
-        kept += [(t, marked(v, "after " + pl["name"])) for t, v in after]
-        shown = {id(v) for _, v in after}
-        tiles = [(t, v) for t, v in tiles if id(v) not in shown]      # shown marked, not twice
+        # the one who left: from where they stood last in the stay (of several there, the nearest the middle of the
+        # place), then each second the one nearest to where they were the second before
+        last = [feet for t, _, feet in at_place[k] if s0 <= t <= s1]
+        if not last or after_secs <= 0:
+            continue
+        cx, cy = pl["now"][0] + pl["now"][2] / 2, pl["now"][1] + pl["now"][3] / 2
+        prev = min(last[-1], key=lambda f: (f[0] - cx) ** 2 + (f[1] - cy) ** 2)
+        for t in sorted(seen_at):
+            if s1 - step < t <= s1 + after_secs:
+                v, fx, fy = min(seen_at[t], key=lambda p: (p[1] - prev[0]) ** 2 + (p[2] - prev[1]) ** 2)
+                after.append((t, v))
+                prev = (fx, fy)
+    if len(after) > AFTER_MOST:
+        after = [after[int(j * len(after) / AFTER_MOST)] for j in range(AFTER_MOST)]
+    kept += [(t, marked(v, "after " + pl["name"])) for t, v in after]
+    shown = {id(v) for _, v in after}
+    tiles = [(t, v) for t, v in tiles if id(v) not in shown]      # shown marked, not twice
 out = {"counts": counts, "frames": frames}
 if close:
     out["closeups"] = closeup_sheets(tiles, kept)
