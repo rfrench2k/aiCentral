@@ -24,7 +24,7 @@ import sys
 import local_service        # the on-demand service pattern (shared with the other local models)
 
 PORT = local_service.PORTS["dictation"]     # on this computer only
-TASK = "AI Central - Dictation service"     # the scheduled task that starts it (as SYSTEM; the website may run it)
+TASK = local_service.TASKS[PORT]
 NEVER = float("inf")                        # idle minutes: it is not ended for being unused
 
 

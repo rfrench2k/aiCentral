@@ -32,7 +32,7 @@ import local_service        # the on-demand service pattern (shared with voice_c
 import progress_file
 
 PORT = local_service.PORTS["sfx"]       # the sound effects service, on this computer only
-TASK = "AI Central - Sound effects service"     # the scheduled task that starts it (as SYSTEM; the website may run it)
+TASK = local_service.TASKS[PORT]
 IDLE_MINUTES = 10           # the service ends after this long unused
 GIVE_WAY = local_service.VOICES         # services that end before this one starts (two big models never share the card)
 START_WAIT = 400            # seconds a sound waits for the service to be ready after starting it (the model loads from a slow disk)

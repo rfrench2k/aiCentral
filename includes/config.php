@@ -97,7 +97,7 @@ define('AI_LOCAL_SERVICE_PORTS', ['local_tts' => 8765, 'local_feel' => 8766, 'lo
 // session per talk (local/talk_service.py: no model, nothing on the graphics card); the CLI runs in its own folder with its own
 // CLI config, so it never picks up a project's instructions and never shares a config folder with other CLI calls.
 define('AI_TALK_PORT', 8769);                                // the same as local_service.py PORTS["talk"]
-define('AI_TALK_TASK', 'AI Central - Talk service');       // the scheduled task that starts it (as SYSTEM, on demand)
+define('AI_TALK_TASK', 'AI Central - Talk service');       // the scheduled task that starts it (as SYSTEM, on demand); also TASKS in ai/local/local_service.py
 define('AI_TALK_DIR', 'C:\ProgramData\AICentral\talk');  // its working folder (and cli-config: its CLI login folder)
 define('AI_TALK_HOLD_SECONDS', 600);                     // background work (Memories' videos and pictures) waits for a talk until this long after the last thing said
 define('AI_TALK_PHP', 'C:\PHP\php.exe');                  // runs the data tool (local/talk_data.php)

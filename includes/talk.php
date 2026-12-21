@@ -23,7 +23,7 @@ require_once __DIR__ . '/ai_functions.php';
 require_once __DIR__ . '/ClaudeCliRunner.php';
 
 const AI_TALK_OPEN_WAIT = 20;      // seconds to wait for the talk service to start
-const AI_TALK_CARD_WAIT = 400;     // seconds a talk waits for the job on the graphics card to finish (IIS ends a request at 600)
+const AI_TALK_CARD_WAIT = 300;     // seconds one request waits for the job on the graphics card to finish (IIS ends a request at 600); the app asks again
 const AI_TALK_LOAD_WAIT = 60;      // seconds a talk waits for hearing to load, and then for the voice
 
 /** A request to the talk service; $onLine: stream the answer line by line (a turn). Throws when it fails. */
@@ -72,49 +72,61 @@ function ai_talkLoaded(): bool {
     return ai_portListening(AI_LOCAL_SERVICE_PORTS['local_dictation']) && ai_portListening(AI_LOCAL_SERVICE_PORTS['local_tts']);
 }
 
-/** Talk $talk is open: background work waits for it (ai_talkIsOpen) for AI_TALK_HOLD_SECONDS from now. $renewOnly: not when it has ended meanwhile. */
+/** Talk $talk is open: background work waits for it (ai_talkIsOpen) for AI_TALK_HOLD_SECONDS from now, and its voice stays loaded as long. $renewOnly: not when it has ended meanwhile. */
 function ai_talkHold(string $talk, bool $renewOnly = false): void {
     if (AI_GPU_JOBS_DIR === '') return;
     if (!is_dir(AI_GPU_JOBS_DIR)) @mkdir(AI_GPU_JOBS_DIR, 0775, true);
     $marker = AI_GPU_JOBS_DIR . "/$talk.talk";
     clearstatcache();
-    if (!$renewOnly || is_file($marker)) @touch($marker);
+    if ($renewOnly && !is_file($marker)) return;
+    @touch($marker);
+    $voice = AI_LOCAL_SERVICE_PORTS['local_tts'];
+    if (!ai_portListening($voice)) return;
+    $curl = curl_init("http://127.0.0.1:$voice/");
+    curl_setopt_array($curl, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => '{"keep": true}', CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 2, CURLOPT_HTTPHEADER => ['Content-Type: application/json']]);
+    curl_exec($curl);       // its unused time counts from now (local_service.py serve)
+    curl_close($curl);
 }
 
 /**
  * Talk $talk can hear and speak: the job on the graphics card has finished (background work starts no new one:
  * ai_talkHold), and the voice service and dictation are loaded together. All of a talk's waiting is here, before it
- * starts (and again only when they have gone, after a long quiet). What it loads is used once, as the first use is slow.
+ * starts (and again only when they have gone, after a long quiet). Both are used once when either was loaded, as the first use after that is slow.
  * One after the other loads quicker than both at once (measured 2026-12-21: hearing 28 s, the voice 16 s).
  * $sample, $sampleText: the talk's voice (as ai_talkSay). $onWait() is called about every second of waiting; it may throw to
- * give up. Throws when the card stays busy or a service does not load.
+ * give up. False when the card is still busy after AI_TALK_CARD_WAIT (ask again: the talk keeps its hold, so no new
+ * background job gets in). Throws when a service does not load.
  */
-function ai_talkReady(string $talk, string $userId, string $programId, string $sayFeature, string $sample, string $sampleText, callable $onWait): void {
-    $wait = function (int $seconds, callable $ready, string $problem) use ($onWait) {
-        for ($end = microtime(true) + $seconds; !$ready(); sleep(1)) {
+function ai_talkReady(string $talk, string $userId, string $programId, string $sayFeature, string $sample, string $sampleText, callable $onWait): bool {
+    $wait = function (float $end, callable $ready) use ($onWait): bool {
+        for (; !$ready(); sleep(1)) {
             $onWait();
-            if (microtime(true) > $end) throw new RuntimeException($problem);
+            if (microtime(true) > $end) return false;
         }
+        return true;
     };
     ai_talkHold($talk);
-    $wait(AI_TALK_CARD_WAIT, fn() => !ai_gpuJobRunning(), 'The server is busy with another job. Try again in a few minutes.');
-    [$hear, $voice] = [AI_LOCAL_SERVICE_PORTS['local_dictation'], AI_LOCAL_SERVICE_PORTS['local_tts']];
-    if (ai_talkLoaded()) return;
-    [$hears, $speaks] = [ai_portListening($hear), ai_portListening($voice)];
-    foreach (['local_sfx', 'local_feel'] as $other) if (ai_portListening(AI_LOCAL_SERVICE_PORTS[$other])) ai_localServiceStop([$other]);
-    ai_ollamaUnload();
-    if (!$hears) {
-        ai_dictationStartService();
-        $wait(AI_TALK_LOAD_WAIT, fn() => ai_portListening($hear), 'Hearing did not load in time. Try again.');
-        if (ai_dictationLocal($sample, 'en', '', 10) === null) throw new RuntimeException('Hearing is not working. Try again.');
+    $cardEnd = microtime(true) + AI_TALK_CARD_WAIT;       // for the card and what else is loading on it together
+    if (!$wait($cardEnd, fn() => !ai_gpuJobRunning(true))) return false;
+    foreach (['local_sfx', 'local_feel'] as $other) {
+        if (!$wait($cardEnd, fn() => ai_localService($other) !== 'starting')) return false;
+        if (ai_portListening(AI_LOCAL_SERVICE_PORTS[$other])) ai_localServiceStop([$other]);
     }
-    if (!$speaks) {
-        ai_localService('local_tts', true, true);
-        $wait(AI_TALK_LOAD_WAIT, fn() => ai_portListening($voice), 'The voice did not load in time. Try again.');
+    ai_ollamaUnload();
+    if (!ai_talkLoaded()) {
+        if (!ai_dictationLoad(AI_TALK_LOAD_WAIT, $onWait)) throw new RuntimeException('Hearing did not load in time. Try again.');
+        $voice = AI_LOCAL_SERVICE_PORTS['local_tts'];
+        if (!ai_portListening($voice)) {
+            ai_localService('local_tts', true, true);
+            if (!$wait(microtime(true) + AI_TALK_LOAD_WAIT, fn() => ai_portListening($voice))) throw new RuntimeException('The voice did not load in time. Try again.');
+        }
         $out = AI_TALK_DIR . "\\talk-$talk-ready.mp3";
         ai_talkSay($userId, $programId, $sayFeature, $sample, $sampleText, 'Let me check.', $out);
         @unlink($out);
+        if (ai_dictationLocal($sample, 'en', '', 10) === null) throw new RuntimeException('Hearing is not working. Try again.');       // last: the voice's loading slows its next use
     }
+    ai_talkHold($talk, true);       // the quiet counts from when it is ready
+    return true;
 }
 
 /** A Claude CLI session for one talk, open from now (ai_talkHold); $system: the talk's instructions (who is talking, how to speak). Returns its id. Nothing is left of one that fails. */
@@ -182,7 +194,7 @@ function ai_talkClose(string $talk): void {
     foreach (glob(AI_TALK_DIR . "\\talk-$talk-*") ?: [] as $f) @unlink($f);
 }
 
-/** What was said in $wav (16 kHz mono wav), on dictation's loaded Whisper (loaded by ai_talkReady). */
+/** What was said in $wav (16 kHz mono wav), on dictation's loaded Whisper (loaded before: ai_talkReady, or ai_dictationLoad). */
 function ai_talkHear(string $userId, string $programId, string $featureCode, string $wav): string {
     $start = microtime(true);
     $seconds = max(0, (filesize($wav) - 44) / 32000);

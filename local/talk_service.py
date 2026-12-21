@@ -35,7 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import local_service  # noqa: E402
 
 PORT = local_service.PORTS["talk"]
-TASK = "AI Central - Talk service"     # the scheduled task that starts it (as SYSTEM; the website may run it)
+TASK = local_service.TASKS[PORT]
 IDLE_MINUTES = 30                       # the service ends after this long with no talk open
 TALK_IDLE_MINUTES = 60                  # a talk with no turn this long is closed (the app went away)
 TURN_SECONDS = 300                      # a turn that has not finished by then is given up

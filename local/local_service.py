@@ -17,7 +17,7 @@ talk keeps it beside the voice (keep_dictation: the two fit, includes/talk.php).
     start(task, port, give_way)            runs the task unless it is answering (the give_way services end first)
     state(task, port, start_it, give_way)  'ready' | 'starting' | 'off' (what --state / --start print)
     serve(port, idle_minutes, handle)      the service: handle(request dict) -> answer dict, one at a time
-    stop(port)                             asks it to end now (after the request it is on), e.g. before a heavy job
+    stop(port)                             asks it to end now (after the request it is on, or once its model has loaded), e.g. before a heavy job
                                            needs the whole graphics card ("--stop")
     call(port, task, request, wait, timeout, give_way)   a request to the service, starting it first; None when it
                                            cannot be reached
@@ -33,12 +33,20 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORTS = {"voice": 8765, "feel": 8766, "sfx": 8767, "dictation": 8768, "talk": 8769}      # each service's port, on this computer only (also AI_LOCAL_SERVICE_PORTS in includes/config.php)
+TASKS = {       # the scheduled task that starts each (as SYSTEM; the website may run it)
+    PORTS["voice"]: "AI Central - Voice service",
+    PORTS["feel"]: "AI Central - Feeling voice service",
+    PORTS["sfx"]: "AI Central - Sound effects service",
+    PORTS["dictation"]: "AI Central - Dictation service",
+    PORTS["talk"]: "AI Central - Talk service",             # also AI_TALK_TASK in includes/config.php
+}
+LOAD_MAX = 420          # seconds a model may take to load (sound effects, from a slow disk, take the longest: up to 400); after that it hangs
 VOICES = (PORTS["voice"], PORTS["feel"])                # the voice services (they may share the card with each other)
 
 
 def listening(port):
     try:
-        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
         return True
     except OSError:
         return False
@@ -81,6 +89,12 @@ def serve(port, idle_minutes, handle):
         def do_POST(self):
             try:
                 j = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                if j.get("keep"):           # still wanted (a talk is open): the unused time starts again
+                    used[0] = time.time()
+                    self.send_response(200)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if j.get("stop"):
                     with lock:          # after the request it is on
                         self.send_response(200)
@@ -105,11 +119,18 @@ def serve(port, idle_minutes, handle):
 
 
 def stop(port):
-    if listening(port):
-        try:
-            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/", data=b'{"stop": true}', headers={"Content-Type": "application/json"}), timeout=600).read()
-        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
-            pass        # it ended before answering
+    end = time.time() + LOAD_MAX
+    while not listening(port):
+        if not task_running(TASKS[port]):
+            return "off"
+        if time.time() > end:           # it hangs: ended from outside, so the graphics card is free
+            subprocess.run(["schtasks", "/end", "/tn", TASKS[port]], capture_output=True)
+            return "starting" if task_running(TASKS[port]) else "off"
+        time.sleep(1)                   # still loading its model: it can only be asked once it answers
+    try:
+        urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/", data=b'{"stop": true}', headers={"Content-Type": "application/json"}), timeout=600).read()
+    except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
+        pass        # it ended before answering
     return "off" if not listening(port) else "ready"
 
 

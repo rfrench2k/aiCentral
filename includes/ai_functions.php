@@ -1177,23 +1177,18 @@ function ai_portListening(int $port): bool {
 
 /** Ends the dictation service now (after the recording it is on), so something else can have the graphics card. */
 function ai_dictationStop(): void {
-    $port = AI_LOCAL_SERVICE_PORTS['local_dictation'];
-    if (!ai_portListening($port)) return;
-    $curl = curl_init("http://127.0.0.1:$port/");
-    curl_setopt_array($curl, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => '{"stop": true}', CURLOPT_RETURNTRANSFER => true,
-                              CURLOPT_HTTPHEADER => ['Content-Type: application/json'], CURLOPT_TIMEOUT => 600]);
-    curl_exec($curl);       // answers (or closes) once it has ended
-    curl_close($curl);
+    ai_localServiceStop(['local_dictation']);
 }
 
 /**
  * The graphics card is in use from now until ai_gpuJobEnd: a marker file in AI_GPU_JOBS_DIR, kept locked while this
  * process lives (Windows lets go of the lock when a process dies, so a job that crashed never counts). Returns the marker.
+ * $besideDictation: a job dictation need not give way to (an Ollama model); only a talk waits for it.
  */
-function ai_gpuClaim(): string {
+function ai_gpuClaim(bool $besideDictation = false): string {
     if (AI_GPU_JOBS_DIR === '') return '';
     if (!is_dir(AI_GPU_JOBS_DIR)) @mkdir(AI_GPU_JOBS_DIR, 0775, true);
-    $marker = AI_GPU_JOBS_DIR . '/' . bin2hex(random_bytes(8)) . '.job';
+    $marker = AI_GPU_JOBS_DIR . '/' . bin2hex(random_bytes(8)) . ($besideDictation ? '.beside' : '.job');
     if (!$file = @fopen($marker, 'x')) return '';
     flock($file, LOCK_EX);
     $GLOBALS['aiGpuClaims'][$marker] = $file;      // held open: closing it would let the lock go
@@ -1204,8 +1199,8 @@ function ai_gpuClaim(): string {
  * ai_gpuClaim for background work, or null while a talk is open. It claims first and then looks, and a talk says it is
  * open first and then looks for claims (ai_talkReady), so the two never both think the card is free.
  */
-function ai_gpuClaimBackground(): ?string {
-    $marker = ai_gpuClaim();
+function ai_gpuClaimBackground(bool $besideDictation = false): ?string {
+    $marker = ai_gpuClaim($besideDictation);
     if (!ai_talkIsOpen()) return $marker;
     ai_gpuJobEnd($marker);
     return null;
@@ -1236,9 +1231,19 @@ function ai_dictationLocal(string $audio, string $language, string $prompt, floa
 
 /** Starts the dictation service in the background (it loads in a few seconds; the caller does not wait). */
 function ai_dictationStartService(): void {
-    [$script, $modelsDir] = AI_LOCAL_MODELS['local_dictation'];
-    if (AI_WHISPER_PYTHON === '' || $modelsDir === '') return;
-    pclose(popen('start "" /B ' . escapeshellarg(AI_WHISPER_PYTHON) . ' ' . escapeshellarg($script) . ' --start --models-dir ' . escapeshellarg($modelsDir), 'r'));
+    ai_localServiceStart('local_dictation');
+}
+
+/** Dictation loaded: started when it is off and waited for, up to $seconds. $onWait() is called about every second meanwhile. False when it did not load in time. */
+function ai_dictationLoad(int $seconds, ?callable $onWait = null): bool {
+    $port = AI_LOCAL_SERVICE_PORTS['local_dictation'];
+    if (ai_portListening($port)) return true;
+    ai_dictationStartService();
+    for ($end = microtime(true) + $seconds; !ai_portListening($port); sleep(1)) {
+        if ($onWait) $onWait();
+        if (microtime(true) > $end) return false;
+    }
+    return true;
 }
 
 /**
@@ -1284,10 +1289,10 @@ function ai_gpuTaken(): bool {
     return ai_gpuJobRunning();
 }
 
-/** Whether a job is on the graphics card (a marker of ai_gpuClaim still locked; one its process left behind is removed). */
-function ai_gpuJobRunning(): bool {
+/** Whether a job is on the graphics card (a marker of ai_gpuClaim still locked; one its process left behind is removed). $all: also the ones that run beside dictation. */
+function ai_gpuJobRunning(bool $all = false): bool {
     $running = false;
-    foreach (AI_GPU_JOBS_DIR !== '' ? (glob(AI_GPU_JOBS_DIR . '/*.job') ?: []) : [] as $marker) {
+    foreach (AI_GPU_JOBS_DIR !== '' ? (glob(AI_GPU_JOBS_DIR . ($all ? '/*.{job,beside}' : '/*.job'), GLOB_BRACE) ?: []) : [] as $marker) {
         if (!$file = @fopen($marker, 'r')) continue;      // it just ended
         $left = flock($file, LOCK_SH | LOCK_NB) && fstat($file)['mtime'] < time() - 5;      // a new one is locked a moment after it is made
         fclose($file);
@@ -1342,12 +1347,32 @@ function ai_localModelInstalled(string $provider, string $modelCode): bool {
  */
 function ai_localService(string $provider, bool $start = false, bool $keepDictation = false): string {
     if (!in_array($provider, AI_LOCAL_SERVICES, true) || !isset(AI_LOCAL_MODELS[$provider])) return 'off';
+    if (ai_portListening(AI_LOCAL_SERVICE_PORTS[$provider])) return 'ready';
+    if ($start) return ai_localServiceStart($provider, $keepDictation) ? 'starting' : 'off';
+    return ai_localServiceRun($provider, '--state') === 'starting' ? 'starting' : 'off';
+}
+
+/** The command of local service $provider's own script with $option (--state, --start, --stop); '' when it is not set up here. */
+function ai_localServiceCommand(string $provider, string $option): string {
     [$script, $modelsDir] = AI_LOCAL_MODELS[$provider];
     $python = AI_LOCAL_MODELS[$provider][2] ?? AI_WHISPER_PYTHON;
-    if ($python === '' || $modelsDir === '') return 'off';
-    exec(escapeshellarg($python) . ' ' . escapeshellarg($script) . ($start ? ' --start' : ' --state') . ($keepDictation ? ' --keep-dictation' : '') . ' --models-dir ' . escapeshellarg($modelsDir) . ' 2>&1', $out, $rc);
-    $state = trim((string) end($out));
-    return in_array($state, ['ready', 'starting'], true) ? $state : 'off';
+    return $python === '' || $modelsDir === '' ? '' : escapeshellarg($python) . ' ' . escapeshellarg($script) . " $option --models-dir " . escapeshellarg($modelsDir);
+}
+
+/** Runs it and waits: the state it answers. */
+function ai_localServiceRun(string $provider, string $option): string {
+    $command = ai_localServiceCommand($provider, $option);
+    if ($command === '') return 'off';
+    exec($command . ' 2>&1', $out);
+    return trim((string) end($out));
+}
+
+/** Starts local service $provider without waiting: what gives way to it may first have to finish loading. False when it is not set up here. */
+function ai_localServiceStart(string $provider, bool $keepDictation = false): bool {
+    $command = ai_localServiceCommand($provider, '--start' . ($keepDictation ? ' --keep-dictation' : ''));
+    if ($command === '') return false;
+    pclose(popen('start "" /B ' . $command . ' >NUL 2>&1', 'r'));
+    return true;
 }
 
 /**
@@ -1356,11 +1381,9 @@ function ai_localService(string $provider, bool $start = false, bool $keepDictat
  */
 function ai_localServiceStop(array $providers = []): void {
     foreach ($providers ?: AI_LOCAL_SERVICES as $provider) {
-        if (!in_array($provider, AI_LOCAL_SERVICES, true) || !isset(AI_LOCAL_MODELS[$provider])) continue;
-        [$script, $modelsDir] = AI_LOCAL_MODELS[$provider];
-        $python = AI_LOCAL_MODELS[$provider][2] ?? AI_WHISPER_PYTHON;
-        if ($python === '' || $modelsDir === '') continue;
-        exec(escapeshellarg($python) . ' ' . escapeshellarg($script) . ' --stop --models-dir ' . escapeshellarg($modelsDir) . ' 2>&1');
+        if (!isset(AI_LOCAL_SERVICE_PORTS[$provider], AI_LOCAL_MODELS[$provider])) continue;
+        $state = ai_localServiceRun($provider, '--stop');
+        if ($state !== 'off') aiCentral_logMessage("The service $provider did not stop: $state", 'ERROR');
     }
 }
 

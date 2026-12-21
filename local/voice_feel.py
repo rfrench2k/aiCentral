@@ -27,7 +27,7 @@ import sys
 import local_service        # the on-demand service pattern (shared with voice_clone.py)
 
 PORT = local_service.PORTS["feel"]     # the feeling voice service, on this computer only
-TASK = "AI Central - Feeling voice service"     # the scheduled task that starts it (as SYSTEM; the website may run it)
+TASK = local_service.TASKS[PORT]
 IDLE_MINUTES = 10           # the service ends after this long unused
 GIVE_WAY = (local_service.PORTS["sfx"],)     # services that end before this one starts (two big models never share the card)
 START_WAIT = 120            # seconds a clip waits for the service to be ready after starting it
