@@ -20,7 +20,8 @@ options: {"frames": 12, "min_score": 0.4, "classes": ["person", "dog", "cat"], "
          the middle of the bottom of their box (their feet, or where the counter hides them) is inside it; each frame
          counts for its whole second. A stay of "least" seconds or more is kept, and with closeups each second of it
          adds a close-up of the place itself (its name on it), kept before the people's close-ups are thinned out (at
-         most PLACE_MOST a place).
+         most PLACE_MOST a place); and the people seen in the AFTER_SECONDS after each stay ends get close-ups marked
+         "after <name>" (at most AFTER_MOST a stay), also kept: what someone carries away from the place.
 out:     {"counts": {"person": <most seen in one frame>, "dog": ..., "cat": ...},
           "frames": [{"time": <sec>, "found": [[class, score, x, y, w, h], ...]}, ...],
           "closeups": {"files": [...], "times": [<sec of close-up 1>, ...]},
@@ -51,6 +52,9 @@ min_score = float(opt.get("min_score", 0.4))
 PLACE_GAP = 2.5     # seconds a person may be missed inside a stay (turned away, hidden by the door) before it ends
 PLACE_MOST = 30     # close-ups of one place kept, spread evenly over its stays
 PLACE_MATCH = 15    # the fewest matching points between a clip and a place's picture to trust where the place is now
+PLACE_TALL = 3      # a place's close-up shows this many times its height above it: the person standing on it
+AFTER_SECONDS = 10  # after a stay ends, how long the people are shown close up (what they carry away)
+AFTER_MOST = 8      # close-ups of the people after one stay, spread evenly
 
 model = YOLO(os.path.join(a.models_dir, a.model, a.model + ".pt"))
 ids = [i for i, n in model.names.items() if n in want]
@@ -134,11 +138,12 @@ def align_places(path):
 
 
 def place_view(img, box, name):
-    """A place's part of the frame with a margin, whole (not cropped to a square: black bars), its name written on it."""
+    """A place's part of the frame with a margin, and above it whoever stands there (the box is where their feet are:
+    PLACE_TALL times its height above it), whole (not cropped to a square: black bars), its name written on it."""
     h, w = img.shape[:2]
     x, y, bw, bh = box
     m = 0.2
-    x1, y1 = int(max(0, (x - bw * m) * w)), int(max(0, (y - bh * m) * h))
+    x1, y1 = int(max(0, (x - bw * m) * w)), int(max(0, (y - bh * PLACE_TALL) * h))
     x2, y2 = int(min(w, (x + bw * (1 + m)) * w)), int(min(h, (y + bh * (1 + m)) * h))
     part = img[y1:y2, x1:x2]
     size = int(close.get("size", 320))
@@ -148,6 +153,14 @@ def place_view(img, box, name):
     out[:part.shape[0], (size - part.shape[1]) // 2:(size - part.shape[1]) // 2 + part.shape[1]] = part
     for color, thick in (((0, 0, 0), 5), ((255, 255, 255), 2)):
         cv2.putText(out, name, (6, size - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, thick, cv2.LINE_AA)
+    return out
+
+
+def marked(img, text):
+    """A copy of a close-up with text written along its bottom."""
+    out = img.copy()
+    for color, thick in (((0, 0, 0), 5), ((255, 255, 255), 2)):
+        cv2.putText(out, text, (6, out.shape[0] - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, thick, cv2.LINE_AA)
     return out
 
 
@@ -191,6 +204,7 @@ close = opt.get("closeups")
 places = opt.get("places") or []
 tiles = []
 at_place = [[] for _ in places]       # per place: [(time, its view or None)] for each frame someone was there
+people = []                           # the people's close-ups [(time, image, feet x, feet y)], for what they carry away from a place
 if places and not os.path.splitext(a.media)[1].lower() in (".jpg", ".jpeg", ".png", ".webp", ".bmp"):
     align_places(a.media)
 pictures, length = frames_of(a.media)
@@ -207,6 +221,8 @@ for i, (t, img) in enumerate(pictures):
         here[name] += 1
         if close and name == close.get("class", "person"):
             tiles.append((t, closeup(img, x1, y1, x2, y2)))
+            if places and name == "person":
+                people.append((t, tiles[-1][1], (x1 + x2) / 2 / w, y2 / h))
         if name == "person":
             fx, fy = (x1 + x2) / 2 / w, y2 / h
             for k, pl in enumerate(places):
@@ -232,6 +248,21 @@ for k, pl in enumerate(places):
     if len(views) > PLACE_MOST:
         views = [views[int(j * len(views) / PLACE_MOST)] for j in range(PLACE_MOST)]
     kept += views
+    for s0, s1 in stays:
+        # at each moment, the one nearest the place (who just left it, not the others in the room)
+        near = {}
+        if pl.get("now"):
+            cx, cy = pl["now"][0] + pl["now"][2] / 2, pl["now"][1] + pl["now"][3] / 2
+            for t, v, fx, fy in people:
+                d = (fx - cx) ** 2 + (fy - cy) ** 2
+                if s1 - step < t <= s1 + AFTER_SECONDS and (t not in near or d < near[t][0]):
+                    near[t] = (d, v)
+        after = [(t, near[t][1]) for t in sorted(near)]
+        if len(after) > AFTER_MOST:
+            after = [after[int(j * len(after) / AFTER_MOST)] for j in range(AFTER_MOST)]
+        kept += [(t, marked(v, "after " + pl["name"])) for t, v in after]
+        shown = {id(v) for _, v in after}
+        tiles = [(t, v) for t, v in tiles if id(v) not in shown]      # shown marked, not twice
 out = {"counts": counts, "frames": frames}
 if close:
     out["closeups"] = closeup_sheets(tiles, kept)
