@@ -152,6 +152,7 @@ p.add_argument("--serve", action="store_true")
 p.add_argument("--state", action="store_true")
 p.add_argument("--start", action="store_true")
 p.add_argument("--stop", action="store_true")
+p.add_argument("--keep-dictation", action="store_true")     # with --start: dictation stays loaded beside it (a talk)
 a = p.parse_args()
 if a.serve:
     serve(a.models_dir, a.model)
@@ -160,7 +161,7 @@ if a.stop:
     print(local_service.stop(PORT))
     sys.exit(0)
 if a.state or a.start:
-    print(local_service.state(TASK, PORT, a.start, GIVE_WAY))
+    print(local_service.state(TASK, PORT, a.start, GIVE_WAY, a.keep_dictation))
     sys.exit(0)
 
 opt = json.load(open(a.options, encoding="utf-8"))

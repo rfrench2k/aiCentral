@@ -9,7 +9,8 @@ the script's normal run hands its request to the service, starting it first.
 
 Two big models never share the graphics card: a service that starts first ends the ones it must not share it with
 (give_way: their ports, from PORTS), each after the request it is on. The dictation service (dictation_service.py) is
-the exception that stays loaded while unused: every other service ends it first, and never the other way round.
+the exception that stays loaded while unused: every other service ends it first, and never the other way round. Only a
+talk keeps it beside the voice (keep_dictation: the two fit, includes/talk.php).
 
     listening(port)                        is it answering
     task_running(task)                     the task runs (loading the model, not answering yet)
@@ -48,16 +49,16 @@ def task_running(task):
     return "Running" in r.stdout
 
 
-def start(task, port, give_way=()):
+def start(task, port, give_way=(), keep_dictation=False):
     if not listening(port):
-        for p in tuple(give_way) + ((PORTS["dictation"],) if port != PORTS["dictation"] else ()):     # dictation gives way to every other service
+        for p in tuple(give_way) + ((PORTS["dictation"],) if port != PORTS["dictation"] and not keep_dictation else ()):     # dictation gives way to every other service
             stop(p)
         subprocess.run(["schtasks", "/run", "/tn", task], capture_output=True)
 
 
-def state(task, port, start_it=False, give_way=()):
+def state(task, port, start_it=False, give_way=(), keep_dictation=False):
     if start_it:
-        start(task, port, give_way)
+        start(task, port, give_way, keep_dictation)
     return "ready" if listening(port) else ("starting" if start_it or task_running(task) else "off")
 
 

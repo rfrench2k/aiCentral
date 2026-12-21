@@ -5,7 +5,7 @@ settings as whisper_transcribe.py; free, the audio never leaves the server.
 
 Unlike the other on-demand services (local_service.py) it does not end when unused: dictation is used often, so it
 stays loaded until something else needs the graphics card. Then it gives way: every other service ends it before it
-starts (local_service.start), and every local model job ends it first (ai_runLocalModel). While the card is taken,
+starts (local_service.start; not when a talk starts the voice), and every local model job ends it first (ai_runLocalModel). While the card is taken,
 api/dictation.php sends dictation to Groq; the first dictation after the card is free starts this service again.
 
   python dictation_service.py --serve --models-dir <folder> [--model large-v3]     the service (task TASK, as SYSTEM,

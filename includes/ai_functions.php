@@ -10,6 +10,7 @@ require_once __DIR__ . '/AIProviderManager.php';
 require_once __DIR__ . '/KeyManager.php';
 require_once __DIR__ . '/../common/common_ai.php';
 require_once __DIR__ . '/../common/aPRIV_API.php';
+require_once dirname(__DIR__, 2) . '/common/procRun.php';
 
 /**
  * Main function for making AI requests
@@ -1114,7 +1115,8 @@ function ai_providerApiBase($provider) {
  * and usage log as every request; free. For long work the caller can watch a progress file (0-100).
  *
  * @param array $params user_id, program_id, feature_code, input (the file: audio, video or picture), options (the
- *   model's own, see its script in /ai/local), progress_file (optional), timeout (seconds, default 3600)
+ *   model's own, see its script in /ai/local), progress_file (optional), timeout (seconds: the job and everything it
+ *   started are ended after this; none = no limit), background (true: it waits while a talk is open, ai_talkIsOpen)
  * @return array ['success' => bool, 'result' => the model's answer (array), 'seconds' => media length, 'model' => code, 'error' => string]
  */
 function ai_runLocalModel($params) {
@@ -1135,17 +1137,23 @@ function ai_runLocalModel($params) {
     $outFile = tempnam(sys_get_temp_dir(), 'ail');
     file_put_contents($optFile, json_encode((object)($params['options'] ?? []), JSON_UNESCAPED_SLASHES));
     // dictation gives the graphics card to this job, unless it is a small model that shares the card (AI_GPU_SHARED)
-    $gpuJob = in_array($provider, AI_GPU_SHARED, true) ? '' : ai_gpuJobBegin((int)($params['timeout'] ?? 3600));
+    $gpuJob = in_array($provider, AI_GPU_SHARED, true) ? '' : ai_gpuJobBegin(!empty($params['background']));
+    $start = microtime(true);       // the time logged is the job's, not its wait for a talk
     try {
-        $cmd = escapeshellarg($python) . ' ' . escapeshellarg($script) . ' ' . escapeshellarg($params['input']) . ' ' . escapeshellarg($outFile)
-             . ' --model ' . escapeshellarg($model['model_code']) . ' --models-dir ' . escapeshellarg($modelsDir) . ' --options ' . escapeshellarg($optFile)
-             . (!empty($params['progress_file']) ? ' --progress ' . escapeshellarg($params['progress_file']) : '');
-        exec($cmd . ' 2>&1', $output, $exitCode);
+        $cmd = [$python, $script, $params['input'], $outFile, '--model', $model['model_code'], '--models-dir', $modelsDir, '--options', $optFile];
+        if (!empty($params['progress_file'])) array_push($cmd, '--progress', $params['progress_file']);
+        $run = procRun($cmd, isset($params['timeout']) ? (int)$params['timeout'] : null);
         $ms = (int)round((microtime(true) - $start) * 1000);
+        $lines = fn($text) => array_values(array_filter(array_map('trim', preg_split('/\R/', (string)$text)), 'strlen'));
+        $output = $lines($run['out']);
         $info = json_decode((string)end($output), true) ?: [];
         $result = json_decode((string)file_get_contents($outFile), true);
-        if ($exitCode !== 0 || !is_array($result)) {
-            $error = "Local model failed (exit $exitCode): " . implode(' ', array_slice($output, -3));
+        if ($run['code'] !== 0 || !is_array($result)) {
+            $error = match (true) {
+                !$run['started'] => 'Local model could not start',
+                $run['timed_out'] => "Local model stopped: it took more than {$params['timeout']} s",
+                default => "Local model failed (exit {$run['code']}): " . implode(' ', array_slice(array_merge($output, $lines($run['err'])), -3)),
+            };
             ai_logAudioUsage($params['user_id'], $params['program_id'], $params['feature_code'], $model, ['type' => $provider, 'input' => basename($params['input'])], 0, $ms, 'error', $error);
             return ['success' => false, 'error' => $error];
         }
@@ -1179,15 +1187,35 @@ function ai_dictationStop(): void {
 }
 
 /**
- * A local model job starts: dictation gives the graphics card to it (ai_dictationStop), and a marker in AI_GPU_JOBS_DIR
- * says the card is taken until the job ends (ai_gpuJobEnd) or its $seconds are up (a job that died). Returns the marker.
+ * The graphics card is in use from now until ai_gpuJobEnd: a marker file in AI_GPU_JOBS_DIR, kept locked while this
+ * process lives (Windows lets go of the lock when a process dies, so a job that crashed never counts). Returns the marker.
  */
-function ai_gpuJobBegin(int $seconds): string {
-    ai_dictationStop();
+function ai_gpuClaim(): string {
     if (AI_GPU_JOBS_DIR === '') return '';
     if (!is_dir(AI_GPU_JOBS_DIR)) @mkdir(AI_GPU_JOBS_DIR, 0775, true);
     $marker = AI_GPU_JOBS_DIR . '/' . bin2hex(random_bytes(8)) . '.job';
-    @file_put_contents($marker, (string)(time() + max(60, $seconds) + 600));     // until when it counts
+    if (!$file = @fopen($marker, 'x')) return '';
+    flock($file, LOCK_EX);
+    $GLOBALS['aiGpuClaims'][$marker] = $file;      // held open: closing it would let the lock go
+    return $marker;
+}
+
+/**
+ * ai_gpuClaim for background work, or null while a talk is open. It claims first and then looks, and a talk says it is
+ * open first and then looks for claims (ai_talkReady), so the two never both think the card is free.
+ */
+function ai_gpuClaimBackground(): ?string {
+    $marker = ai_gpuClaim();
+    if (!ai_talkIsOpen()) return $marker;
+    ai_gpuJobEnd($marker);
+    return null;
+}
+
+/** A local model job starts: it claims the graphics card ($background: once no talk is open) and dictation gives way to it. Returns its marker. */
+function ai_gpuJobBegin(bool $background = false): string {
+    if ($background) while (($marker = ai_gpuClaimBackground()) === null) sleep(3);
+    else $marker = ai_gpuClaim();
+    ai_dictationStop();
     return $marker;
 }
 
@@ -1237,25 +1265,66 @@ function ai_dictationTranscribe(string $userId, string $audio, string $language,
                                 : ['success' => true, 'text' => trim((string)$r['text']), 'where' => 'groq', 'error' => null];
 }
 
-/** A local model job ended: its marker goes. */
+/** A job on the graphics card ended: its marker goes. */
 function ai_gpuJobEnd(string $marker): void {
-    if ($marker !== '') @unlink($marker);
+    if (!isset($GLOBALS['aiGpuClaims'][$marker])) return;
+    fclose($GLOBALS['aiGpuClaims'][$marker]);
+    unset($GLOBALS['aiGpuClaims'][$marker]);
+    @unlink($marker);
 }
 
 /**
  * Whether something other than dictation has the graphics card: another local service is loaded, or a local model
- * job is running (a marker of ai_gpuJobBegin still in time; markers past their time are removed).
+ * job is running (ai_gpuJobRunning).
  */
 function ai_gpuTaken(): bool {
     foreach (AI_LOCAL_SERVICE_PORTS as $provider => $port) {
         if ($provider !== 'local_dictation' && ai_portListening($port)) return true;
     }
-    $taken = false;
+    return ai_gpuJobRunning();
+}
+
+/** Whether a job is on the graphics card (a marker of ai_gpuClaim still locked; one its process left behind is removed). */
+function ai_gpuJobRunning(): bool {
+    $running = false;
     foreach (AI_GPU_JOBS_DIR !== '' ? (glob(AI_GPU_JOBS_DIR . '/*.job') ?: []) : [] as $marker) {
-        if ((int)@file_get_contents($marker) > time()) $taken = true;
+        if (!$file = @fopen($marker, 'r')) continue;      // it just ended
+        $left = flock($file, LOCK_SH | LOCK_NB) && fstat($file)['mtime'] < time() - 5;      // a new one is locked a moment after it is made
+        fclose($file);
+        if ($left) @unlink($marker);
+        else $running = true;
+    }
+    return $running;
+}
+
+/**
+ * Whether a talk is open (ai/includes/talk.php): background work waits for it, as the graphics card does not hold both
+ * (owner 2026-12-21). Its marker <talk>.talk in AI_GPU_JOBS_DIR counts until AI_TALK_HOLD_SECONDS after it was last
+ * touched (ai_talkHold); older ones are removed.
+ */
+function ai_talkIsOpen(): bool {
+    clearstatcache();
+    $open = false;
+    foreach (AI_GPU_JOBS_DIR !== '' ? (glob(AI_GPU_JOBS_DIR . '/*.talk') ?: []) : [] as $marker) {
+        if ((int)@filemtime($marker) > time() - AI_TALK_HOLD_SECONDS) $open = true;
         else @unlink($marker);
     }
-    return $taken;
+    return $open;
+}
+
+/** Takes every Ollama model off the graphics card (each after the request it is on); the next request loads its model again. */
+function ai_ollamaUnload(): void {
+    require_once __DIR__ . '/processors/OllamaProcessor.php';
+    $chat = (new OllamaProcessor())->getEndpoint('');
+    $call = function (string $url, ?array $body = null): array {
+        $curl = curl_init($url);
+        curl_setopt_array($curl, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 30]);
+        if ($body) curl_setopt_array($curl, [CURLOPT_POST => true, CURLOPT_HTTPHEADER => ['Content-Type: application/json'], CURLOPT_POSTFIELDS => json_encode($body)]);
+        $out = json_decode((string)curl_exec($curl), true);
+        curl_close($curl);
+        return is_array($out) ? $out : [];
+    };
+    foreach ($call(dirname($chat) . '/ps')['models'] ?? [] as $m) $call($chat, ['model' => $m['name'], 'messages' => [], 'keep_alive' => 0]);
 }
 
 /** Whether a local model's files are on this server (its folder <models folder>/<model code>), e.g. before offering it. */
@@ -1268,14 +1337,15 @@ function ai_localModelInstalled(string $provider, string $modelCode): bool {
  * A local model that runs as an on-demand service (AI_LOCAL_SERVICES: the voice cloner, the feeling voice, sound effects): is it ready, and
  * start it ($start: a page about to use it, e.g. Say it as it opens). It ends by itself when unused (its script says
  * how long), so nothing holds the graphics card or memory between uses. The model's own script answers (--state / --start).
+ * $keepDictation (the voice cloner only): starting it leaves dictation loaded beside it, as a talk needs both.
  * @return string 'ready', 'starting' or 'off' ('off' too when the provider has no service or is not configured)
  */
-function ai_localService(string $provider, bool $start = false): string {
+function ai_localService(string $provider, bool $start = false, bool $keepDictation = false): string {
     if (!in_array($provider, AI_LOCAL_SERVICES, true) || !isset(AI_LOCAL_MODELS[$provider])) return 'off';
     [$script, $modelsDir] = AI_LOCAL_MODELS[$provider];
     $python = AI_LOCAL_MODELS[$provider][2] ?? AI_WHISPER_PYTHON;
     if ($python === '' || $modelsDir === '') return 'off';
-    exec(escapeshellarg($python) . ' ' . escapeshellarg($script) . ($start ? ' --start' : ' --state') . ' --models-dir ' . escapeshellarg($modelsDir) . ' 2>&1', $out, $rc);
+    exec(escapeshellarg($python) . ' ' . escapeshellarg($script) . ($start ? ' --start' : ' --state') . ($keepDictation ? ' --keep-dictation' : '') . ' --models-dir ' . escapeshellarg($modelsDir) . ' 2>&1', $out, $rc);
     $state = trim((string) end($out));
     return in_array($state, ['ready', 'starting'], true) ? $state : 'off';
 }
@@ -1310,7 +1380,7 @@ function ai_localWhisperTranscribe($audioFilePath, $modelCode, $language) {
     if ($outFile === false) {
         throw new RuntimeException('Could not make a work file');
     }
-    $gpuJob = ai_gpuJobBegin(3600);     // dictation gives the graphics card to this job
+    $gpuJob = ai_gpuJobBegin();     // dictation gives the graphics card to this job
     try {
         $cmd = escapeshellarg(AI_WHISPER_PYTHON) . ' ' . escapeshellarg(AI_WHISPER_SCRIPT) . ' ' . escapeshellarg($audioFilePath) . ' ' . escapeshellarg($outFile)
              . ' --model ' . escapeshellarg($modelCode) . ' --models-dir ' . escapeshellarg(AI_WHISPER_MODELS_DIR)
