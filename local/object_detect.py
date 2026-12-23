@@ -13,7 +13,7 @@ options: {"frames": 12, "min_score": 0.4, "classes": ["person", "dog", "cat"], "
          frames = how many frames of a video, spread evenly; grid = a picture that is a sheet of frames (columns, rows):
          each tile is looked at on its own; closeups = also cut a square around each one of that class found (at least
          "least" pixels of the frame wide), "size" pixels each, numbered from 1 in time order, as sheets of "grid"
-         (columns, rows) in "dir"; more than "max" are thinned out evenly. places = parts of the frame (box: x, y, w, h
+         (columns, rows) in "dir", and each one on its own (no number, "each"); more than "max" are thinned out evenly. places = parts of the frame (box: x, y, w, h
          as parts of "ref", the camera picture it was drawn on) where it matters how long someone stays. The camera's
          view can move (a pan-tilt camera, or bumped), so each clip is first matched to ref (SIFT features, a RANSAC
          homography) and the box carried over; too few matches = not measured (aligned false). A person is there when
@@ -24,10 +24,11 @@ options: {"frames": 12, "min_score": 0.4, "classes": ["person", "dog", "cat"], "
          stay ends, the one who left is followed (from where they last stood, the nearest each second to where they
          were the second before) and shown in close-ups marked "after <name>" (at most AFTER_MOST a place, spread over
          its stays), also kept: what someone carries away from the place.
-         A video whose frames cannot all be read fails (exit 1): a clip read only in part would count too few.
+         A video with fewer than FRAMES_LEAST of its frames readable fails (exit 1): it is damaged, and a clip
+         read that little would count too few. A few frames that cannot be read are left out.
 out:     {"counts": {"person": <most seen in one frame>, "dog": ..., "cat": ...},
           "frames": [{"time": <sec>, "found": [[class, score, x, y, w, h], ...]}, ...],
-          "closeups": {"files": [...], "times": [<sec of close-up 1>, ...]},
+          "closeups": {"files": [...], "times": [<sec of close-up 1>, ...], "each": [<close-up 1 on its own>, ...]},
           "places": [{"name": ..., "aligned": bool, "box": [x, y, w, h] in this clip, "longest": [start, end] or null,
                       "stays": [[<start sec>, <end sec>], ...]}, ...]}   x, y, w, h as parts of the frame (0-1)
 Prints one JSON line: {"seconds": <video length>, "count": <frames looked at>}.
@@ -56,6 +57,7 @@ min_score = float(opt.get("min_score", 0.4))
 PLACE_GAP = 2.5     # seconds a person may be missed inside a stay (turned away, hidden by the door) before it ends
 PLACE_MOST = 30     # close-ups of one place kept, spread evenly over its stays
 PLACE_MATCH = 15    # the fewest matching points between a clip and a place's picture to trust where the place is now
+FRAMES_LEAST = 0.5  # the share of a video's frames that must be readable; under it the clip is damaged (owner 2026-12-22: one unreadable frame of 110 no longer fails a clip)
 AFTER_MOST = 8      # close-ups of the one who left a place, over all its stays, spread evenly
 
 model = YOLO(os.path.join(a.models_dir, a.model, a.model + ".pt"))
@@ -68,11 +70,11 @@ def frames_of(path):
     if img is not None:
         grid = opt.get("grid")
         if not grid:
-            return [(0.0, img)], 0.0
+            return [(0.0, img)], 0.0, 1
         cols, rows = int(grid[0]), int(grid[1])
         h, w = img.shape[:2]
         tw, th = w // cols, h // rows
-        return [(0.0, img[r * th:(r + 1) * th, c * tw:(c + 1) * tw]) for r in range(rows) for c in range(cols)], 0.0
+        return [(0.0, img[r * th:(r + 1) * th, c * tw:(c + 1) * tw]) for r in range(rows) for c in range(cols)], 0.0, cols * rows
     cap = cv2.VideoCapture(path)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
@@ -82,7 +84,8 @@ def frames_of(path):
     for k in range(n):
         idx = int((k + 0.5) * total / n) if total else k
         # the frame count is the file's own estimate, a little high in some files: a frame past the real end is taken
-        # from up to a second before it (after the one taken last); a frame that cannot be read there either is a damaged clip
+        # from up to a second before it (after the one taken last); a frame that cannot be read there either is left
+        # out (each frame carries its own time, so the rest are used as they are)
         for back in (0, int(fps / 2), int(fps)):
             at = idx - back
             if at <= prev:
@@ -94,9 +97,9 @@ def frames_of(path):
                 prev = at
                 break
     cap.release()
-    if len(out) < n:
+    if len(out) < max(1, n * FRAMES_LEAST):          # a damaged clip
         sys.exit(f"only {len(out)} of the {n} frames asked for could be read")
-    return out, round(total / fps, 1) if total else 0.0
+    return out, round(total / fps, 1) if total else 0.0, n
 
 
 def closeup(img, x1, y1, x2, y2):
@@ -194,14 +197,19 @@ def runs_of(times, step):
 
 def closeup_sheets(tiles, kept=()):
     """Writes the close-ups [(time, image)] as numbered sheets, in time order; kept = the places' close-ups, which are
-    never thinned (the people's are, to what is left of "max"). Returns {"files", "times"}."""
+    never thinned (the people's are, to what is left of "max"); each close-up also on its own, without its number (the
+    pictures that prove what an event says). Returns {"files", "times", "each"}."""
     most = max(0, int(close.get("max", 100)) - len(kept))
     if len(tiles) > most:
         tiles = [tiles[int(k * len(tiles) / most)] for k in range(most)]
     tiles = sorted(list(tiles) + list(kept), key=lambda v: v[0])
     cols, rows = (int(v) for v in close.get("grid") or [5, 5])
     size = int(close.get("size", 320))
-    files = []
+    files, each = [], []
+    for n, (_, img) in enumerate(tiles):
+        each.append(os.path.join(close["dir"], f"closeup-{n + 1}.jpg"))
+        if not cv2.imwrite(each[-1], img, [cv2.IMWRITE_JPEG_QUALITY, 90]):
+            raise RuntimeError("could not write " + each[-1])
     for s in range(0, len(tiles), cols * rows):
         part = tiles[s:s + cols * rows]
         sheet = np.zeros(((len(part) + cols - 1) // cols * size, cols * size, 3), np.uint8)
@@ -213,7 +221,7 @@ def closeup_sheets(tiles, kept=()):
         files.append(os.path.join(close["dir"], f"closeups-{len(files) + 1}.jpg"))
         if not cv2.imwrite(files[-1], sheet, [cv2.IMWRITE_JPEG_QUALITY, 90]):
             raise RuntimeError("could not write " + files[-1])
-    return {"files": files, "times": [t for t, _ in tiles]}
+    return {"files": files, "times": [t for t, _ in tiles], "each": each}
 
 
 close = opt.get("closeups")
@@ -224,7 +232,7 @@ at_place = [[] for _ in places]       # per place: [(time, its view or None, [fe
 people = []                           # the people's close-ups [(time, image, feet x, feet y)], for what they carry away from a place
 if places and not os.path.splitext(a.media)[1].lower() in (".jpg", ".jpeg", ".png", ".webp", ".bmp"):
     align_places(a.media)
-pictures, length = frames_of(a.media)
+pictures, length, asked = frames_of(a.media)   # asked: how many frames were asked for (a few may be left out)
 counts = {n: 0 for n in want}
 frames = []
 for i, (t, img) in enumerate(pictures):
@@ -256,7 +264,7 @@ for i, (t, img) in enumerate(pictures):
         open(a.progress, "w").write(str(int(100 * (i + 1) / len(pictures))))
 
 place_out, kept = [], []
-step = length / len(pictures) if length and pictures else 1.0
+step = length / asked if length else 1.0     # the time between frames as asked for, also when a few could not be read
 seen_at = {}                          # time => the people's close-ups then [(image, feet x, feet y)]
 for t, v, fx, fy in people:
     seen_at.setdefault(t, []).append((v, fx, fy))
