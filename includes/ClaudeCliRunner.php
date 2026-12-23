@@ -10,16 +10,18 @@
  *      from the subprocess environment, and before running, `claude auth status`
  *      (free) must report authMethod "claude.ai" (or "oauth_token", the setup-token
  *      subscription token). If it doesn't, nothing runs.
- *   2. Every caller runs the CLI directly, no waiting. Scheduled tasks running
- *      as the owner use the login in his Windows profile. Callers without it
- *      (IIS web requests) use the subscription token from `claude setup-token`
- *      (AICORE_CLAUDE_OAUTH_TOKEN), with their own CLI config folder
- *      (AICORE_CLI_WEB_CONFIG_DIR). Only when neither is there is the job queued
+ *   2. Every caller runs the CLI directly, no waiting. Every caller uses the
+ *      subscription token from `claude setup-token` (AICORE_CLAUDE_OAUTH_TOKEN,
+ *      a year long) when it is set, ahead of a browser login (which runs out
+ *      within weeks). Scheduled tasks running as the owner keep the CLI config
+ *      folder in his Windows profile; callers without it (IIS web requests) get
+ *      their own (AICORE_CLI_WEB_CONFIG_DIR). Only when neither a login nor the
+ *      token is there is the job queued
  *      in aicore.claude_cli_jobs for the "AI Central - CLI Runner" task.
  *
  * Environment:
  *   AICORE_CLAUDE_OAUTH_TOKEN  The owner's subscription token (claude setup-token)
- *                              for callers without his profile, e.g. IIS.
+ *                              used by every caller whenever it is set.
  *   AICORE_CLAUDE_CLI_PATH     (optional) Path to the `claude` executable. Default:
  *                              the npm global claude.exe, else 'claude'.
  */
@@ -72,7 +74,8 @@ function aiCentral_claudeCliCanRunHere(): bool {
 
 /**
  * This process's environment with every API-related variable removed. A caller
- * without its own login gets the subscription token and its own config folder.
+ * with the subscription token set gets it (it beats a browser login), and one without its own login also gets
+ * its own config folder.
  */
 function aiCentral_claudeCliEnv(): array {
     $env = getenv();
@@ -81,12 +84,16 @@ function aiCentral_claudeCliEnv(): array {
             unset($env[$k]);
         }
     }
-    if (!aiCentral_claudeCliOwnLogin() && aiCentral_claudeCliToken() !== null) {
-        if (!is_dir(AICORE_CLI_WEB_CONFIG_DIR)) {
-            @mkdir(AICORE_CLI_WEB_CONFIG_DIR, 0755, true);
-        }
+    // The subscription token lasts a year and is meant for jobs that run on their own, so it is used whenever it is
+    // set, also by a process with its own login (a browser login runs out within weeks and has to be redone by hand).
+    if (aiCentral_claudeCliToken() !== null) {
         $env['CLAUDE_CODE_OAUTH_TOKEN'] = aiCentral_claudeCliToken();
-        $env['CLAUDE_CONFIG_DIR'] = AICORE_CLI_WEB_CONFIG_DIR;
+        if (!aiCentral_claudeCliOwnLogin()) {
+            if (!is_dir(AICORE_CLI_WEB_CONFIG_DIR)) {
+                @mkdir(AICORE_CLI_WEB_CONFIG_DIR, 0755, true);
+            }
+            $env['CLAUDE_CONFIG_DIR'] = AICORE_CLI_WEB_CONFIG_DIR;
+        }
     }
     return $env;
 }
@@ -158,7 +165,7 @@ function aiCentral_claudeCliSubscriptionProblem(): ?string {
  * one list item per argument, quoted by aiCentral_claudeCliCommand: callers
  * never quote or escape anything) and the prompt on stdin.
  *
- * @param string[] $cliArgs e.g. ['--print', '--model', 'claude-opus-5-5', '--json-schema', '{...}']
+ * @param string[] $cliArgs e.g. ['--print', '--model', 'claude-opus-5-6', '--json-schema', '{...}']
  * @return array ['stdout' => string, 'stderr' => string, 'exit_code' => int, 'error' => string|null]
  */
 /**

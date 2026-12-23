@@ -1,0 +1,7 @@
+/* textFormat.css - how TextFormat's (textFormat.js) code blocks and tables look, wherever it is used. Load it beside the script. */
+.md-pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85em; background: var(--bs-light, #f8f9fa); padding: .5rem; border-radius: .25rem; margin: 0 0 .5rem; }
+.md-t { width: 100%; margin: 0 0 .5rem; border-collapse: collapse; }
+.md-t th, .md-t td { border: 1px solid var(--bs-border-color, #dee2e6); padding: .15rem .35rem; vertical-align: top; overflow-wrap: anywhere; text-align: left; }
+.md-t code { overflow-wrap: anywhere; }      /* a long name in a cell wraps instead of widening the table */
+.md-q { border-left: 3px solid var(--bs-border-color, #dee2e6); padding-left: .6rem; margin: 0 0 .5rem; color: var(--bs-secondary-color, #6c757d); }
+.md-q > :last-child { margin-bottom: 0; }

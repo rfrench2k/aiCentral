@@ -5,7 +5,7 @@
  * Runs the Claude CLI jobs that web requests queue in aicore.claude_cli_jobs
  * (see ClaudeCliRunner.php), and the background requests (ai_startRequest,
  * aicore.ai_background_requests) through ai_makeRequest. It runs as the owner's Windows account, so the CLI
- * uses the owner's Claude subscription login, never the API.
+ * uses the owner's Claude subscription (the setup-token token when it is set, else his login), never the API.
  *
  * Runs for about 55 minutes, then exits; the task starts it again (at startup
  * and every 5 minutes, never two at once).
@@ -23,8 +23,8 @@ require_once __DIR__ . '/ClaudeCliRunner.php';
 require_once __DIR__ . '/ai_functions.php';   // background requests (ai_startRequest) run here too
 
 if (!aiCentral_claudeCliCanRunHere()) {
-    aiCentral_logMessage('CLI Runner: this account has no Claude login in its profile; not running', 'ERROR');
-    fwrite(STDERR, "This account has no Claude login in its profile.\n");
+    aiCentral_logMessage('CLI Runner: this account has no Claude login in its profile and no subscription token; not running', 'ERROR');
+    fwrite(STDERR, "This account has no Claude login in its profile and no subscription token.\n");
     exit(1);
 }
 

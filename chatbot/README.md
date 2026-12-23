@@ -25,7 +25,7 @@ The endpoint needs no output buffering (IIS: `responseBufferLimit="0"` for that 
 
 ```
 <link rel="stylesheet" href="/ai/chatbot/chatKit.css">
-<script src="/ai/common/textFormat.js"></script>   (answers shown with **bold** and lists)
+<?= textFormatTags() ?> (from /ai/common/textFormat.php: marked, DOMPurify, textFormat.css and textFormat.js)   (answers shown formatted: bold, lists, tables, code)
 <script src="/ai/chatbot/chatKit.js"></script>
 const chat = ChatKit.create({ endpoint: '/myapp/api.php?action=ask', layout: 'side', title: 'Ask me' });
 chat.ask('Hello');

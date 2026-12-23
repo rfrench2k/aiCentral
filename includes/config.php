@@ -102,7 +102,15 @@ define('AI_TALK_DIR', 'C:\ProgramData\AICentral\talk');  // its working folder (
 define('AI_TALK_LOAD_TIMES', AI_TALK_DIR . '\\load-seconds.ini');  // how long each step of Talk's getting ready took the last time (hear, voice, warm)
 define('AI_TALK_HOLD_SECONDS', 600);                     // background work (Memories' videos and pictures) waits for a talk until this long after the last thing said
 define('AI_TALK_PHP', 'C:\PHP\php.exe');                  // runs the data tool (local/talk_data.php)
-// Talk's data tool (local/talk_data.php): what each database holds, and the app Talk names when it looked there (before the colon). mysql: = MySQL 9.5 (MySQL SQL); pg: = PostgreSQL database skserver, one schema each (PostgreSQL SQL).
+define('AI_TALK_DB_HOST', '127.0.0.1');                    // the database servers the data tool reads (and local/talk_grants.php sets up)
+define('AI_TALK_MYSQL_PORT', 3307);                         // MySQL 9.5
+define('AI_TALK_PG_PORT', 5432);                            // PostgreSQL
+define('AI_TALK_PG_MAIN', 'skserver');                      // its schemas are pg:<schema>; another PostgreSQL database's are pg:<database>.<schema>
+define('AI_TALK_MYSQL_SYSTEM', ['information_schema', 'performance_schema', 'mysql', 'sys']);      // the MySQL server's own databases, never sources
+define('AI_TALK_DATA_SECONDS', 15);                       // a data tool query running longer is stopped
+// Talk's data tool (local/talk_data.php): what each database holds, and the app Talk names when it looked there (before the colon). It only describes:
+// Talk reads every database its login can (found live), described here or not. mysql: = MySQL 9.5 (MySQL SQL); pg:<schema> = PostgreSQL database
+// skserver, one schema each; pg:<database>.<schema> = another PostgreSQL database (PostgreSQL SQL).
 define('AI_TALK_DATA_MAP', [
     'mysql:health'          => 'Health: Fitbit (activity daily/hourly, sleep, heart, floors, weight), Oura, iFit workouts, meals and foods, labs and the medical timeline, wellness goals',
     'mysql:invest'          => 'Invest: brokerage accounts (Fidelity, Wells Fargo), positions, transactions, prices, returns against benchmarks, money put in, crypto',
@@ -142,6 +150,14 @@ define('AI_TALK_DATA_MAP', [
     'pg:transcript'         => 'Transcripts of recordings',
     'pg:search'             => 'The search index',
     'pg:public'             => 'Shared tables',
+    'pg:fantasy'            => 'Fantasy football (current): leagues, teams and managers, drafts, weekly lineups and player stats, matchups, transactions',
+    'pg:me_old'             => 'Me, old copy: early posts and drafts',
+    'mysql:me'              => 'Me, old copy (frozen since Me moved to PostgreSQL, 2026-10-27): About Me, job applications, campaigns, posts, topics',
+    'mysql:home_dns'        => 'Home network: DNS lookups by the devices at home',
+    'pg:me_email.public'    => 'Email Help, old copy: mail accounts, messages, sorting rules and runs',
+    'pg:musicbrainz.musicbrainz' => 'MusicBrainz: the public music encyclopedia (artists, releases, recordings, labels)',
+    'pg:twitterHelp.public' => 'Twitter helper: saved tweets and sessions',
+    'pg:youcandothatnow.public' => 'You Can Do That Now (podcast): guides, steps, ideas, topics, pages',
 ]);
 // Dictation (api/dictation.php) stays loaded but gives way to any other use of the graphics card. A local model job
 // leaves a marker file here while it runs (ai_gpuJobBegin), so dictation goes to Groq meanwhile.

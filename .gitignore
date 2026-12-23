@@ -112,3 +112,6 @@ common/aPRIV_LOCAL.php
 .DS_Store
 Thumbs.db
 bash.exe.stackdump
+
+# Python's compiled cache (made automatically when a service runs)
+__pycache__/

@@ -34,7 +34,7 @@ class ClaudeProcessor implements BaseProcessor {
         aiCentral_logMessage("ClaudeProcessor: Building request", 'DEBUG');
 
         // Start with model
-        $modelCode = $options['model_code'] ?? 'claude-sonnet-5-5';
+        $modelCode = $options['model_code'] ?? 'claude-sonnet-5-6';
         $request = [
             'model' => $modelCode,
             'max_tokens' => $options['max_tokens'] ?? 4096,

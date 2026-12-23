@@ -160,7 +160,7 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/ai/common/header_ai.php';
                         <label class="form-label">Cache Read Price (share of input)</label>
                         <input type="number" id="aicentral-model-cache-read" class="form-control"
                                step="0.0001" min="0" max="1" placeholder="0.10">
-                        <small class="text-muted">Prompt-cache reads: 0.10 on most models, 0.05 on Opus 5.5</small>
+                        <small class="text-muted">Prompt-cache reads as a share of the input price, from the model's pricing page (cache-hit price ÷ input price)</small>
                     </div>
                     <div class="col-md-4 mb-3">
                         <label class="form-label">Fast Mode Price (× standard)</label>

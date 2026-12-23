@@ -3,7 +3,7 @@
  * written. Pair it with /ai/includes/chatKit.php on the server. Works on every site (every site links /ai):
  *
  *   <link rel="stylesheet" href="/ai/chatbot/chatKit.css">
- *   <script src="/ai/common/textFormat.js"></script>   (optional: **bold** and lists in answers)
+ *   <?= textFormatTags() ?> (/ai/common/textFormat.php: marked, DOMPurify, textFormat.css and .js)   (optional: answers shown formatted: bold, lists, tables, code)
  *   <script src="/ai/chatbot/chatKit.js"></script>
  *   const chat = ChatKit.create({ endpoint: '/myapp/api.php?action=ask', layout: 'side', title: 'Ask me' });
  *   chat.ask('Hello');
