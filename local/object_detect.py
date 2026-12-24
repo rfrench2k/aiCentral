@@ -19,8 +19,8 @@ options: {"frames": 12, "min_score": 0.4, "classes": ["person", "dog", "cat"], "
          homography) and the box carried over; too few matches = not measured (aligned false). A person is there when
          the middle of the bottom of their box (their feet, or where the counter hides them) is inside it; each frame
          counts for its whole second. A stay of "least" seconds or more is kept, and with closeups each second of it
-         adds a close-up of the place itself joined with whoever stands there (its name on it), kept before the
-         people's close-ups are thinned out (at most PLACE_MOST a place); and for closeups "after" seconds after each
+         adds a close-up of the place itself joined with whoever stands there (its name on it), chosen before the
+         people's close-ups (at most PLACE_MOST a place, all thinned evenly to "max" if more); and for closeups "after" seconds after each
          stay ends, the one who left is followed (from where they last stood, the nearest each second to where they
          were the second before) and shown in close-ups marked "after <name>" (at most AFTER_MOST a place, spread over
          its stays), also kept: what someone carries away from the place.
@@ -196,10 +196,15 @@ def runs_of(times, step):
 
 
 def closeup_sheets(tiles, kept=()):
-    """Writes the close-ups [(time, image)] as numbered sheets, in time order; kept = the places' close-ups, which are
-    never thinned (the people's are, to what is left of "max"); each close-up also on its own, without its number (the
-    pictures that prove what an event says). Returns {"files", "times", "each"}."""
-    most = max(0, int(close.get("max", 100)) - len(kept))
+    """Writes the close-ups [(time, image)] as numbered sheets, in time order; kept = the places' close-ups, which come
+    first: the people's fill what is left of "max", and the places' are thinned evenly over time only when they alone
+    are more than "max"; each close-up also on its own, without its number (the pictures that prove what an event
+    says). Returns {"files", "times", "each"}."""
+    total = int(close.get("max", 100))
+    kept = sorted(kept, key=lambda v: v[0])
+    if len(kept) > total:
+        kept = [kept[int(k * len(kept) / total)] for k in range(total)]
+    most = max(0, total - len(kept))
     if len(tiles) > most:
         tiles = [tiles[int(k * len(tiles) / most)] for k in range(most)]
     tiles = sorted(list(tiles) + list(kept), key=lambda v: v[0])
